@@ -65,6 +65,11 @@ service cloud.firestore {
         (videoData.segment == 'sales' && hasTeamAccessRecord() && teamAccessData().salesAccess == true) ||
         (videoData.segment == 'both' && hasTeamAccessRecord() && (teamAccessData().operationsAccess == true || teamAccessData().salesAccess == true)) ||
         (videoData.segment == 'custom' && hasTeamAccessRecord() && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true) ||
+        (('audiences' in videoData) && videoData.audiences is list && hasTeamAccessRecord() && (
+          ('operations' in videoData.audiences && teamAccessData().operationsAccess == true) ||
+          ('sales' in videoData.audiences && teamAccessData().salesAccess == true) ||
+          ('custom' in videoData.audiences && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true)
+        )) ||
         (('customEmails' in videoData) && videoData.customEmails is list && userEmail() in videoData.customEmails)
       );
     }
@@ -75,6 +80,14 @@ service cloud.firestore {
 
     function isValidOnboardingStage(stage) {
       return stage is string && stage in ['pre_onboarding', 'post_onboarding'];
+    }
+
+    function isValidPopupTrigger(trigger) {
+      return trigger is string && trigger in ['after_quiz_pass', 'after_video_watch', 'both'];
+    }
+
+    function isValidHttpsUrl(url) {
+      return url is string && url.size() >= 10 && url.size() <= 500 && url.matches('^https://.+');
     }
 
     // -------------------------------------------------------------------------
@@ -123,18 +136,44 @@ service cloud.firestore {
 
     function isValidTrainingVideo(data) {
       return data.keys().hasAll(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'onboardingStage', 'customEmails', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
         && data.description is string && data.description.size() <= 1000
         && data.driveUrl is string && data.driveUrl.size() >= 10 && data.driveUrl.size() <= 500
         && isValidId(data.driveFileId)
         && isValidSegment(data.segment)
+        && (!('audiences' in data) || (
+          data.audiences is list
+          && data.audiences.size() <= 3
+          && data.audiences.hasOnly(['operations', 'sales', 'custom'])
+        ))
+        && (!('trackOrders' in data) || (
+          data.trackOrders is map
+          && data.trackOrders.keys().hasOnly(['operations', 'sales', 'custom'])
+          && (!('operations' in data.trackOrders) || (data.trackOrders.operations is number && data.trackOrders.operations >= 0 && data.trackOrders.operations <= 10000))
+          && (!('sales' in data.trackOrders) || (data.trackOrders.sales is number && data.trackOrders.sales >= 0 && data.trackOrders.sales <= 10000))
+          && (!('custom' in data.trackOrders) || (data.trackOrders.custom is number && data.trackOrders.custom >= 0 && data.trackOrders.custom <= 10000))
+        ))
         && (!('onboardingStage' in data) || isValidOnboardingStage(data.onboardingStage))
         && (!('customEmails' in data) || (
           data.customEmails is list
           && data.customEmails.size() <= 50
           && (data.customEmails.size() == 0 || isValidEmailId(data.customEmails[0]))
         ))
+        && (!('pdfResources' in data) || (
+          data.pdfResources is list
+          && data.pdfResources.size() <= 10
+          && (data.pdfResources.size() == 0 || (
+            data.pdfResources[0] is map
+            && data.pdfResources[0].keys().hasAll(['title', 'url'])
+            && data.pdfResources[0].keys().hasOnly(['title', 'url'])
+            && data.pdfResources[0].title is string && data.pdfResources[0].title.size() >= 1 && data.pdfResources[0].title.size() <= 150
+            && isValidHttpsUrl(data.pdfResources[0].url)
+          ))
+        ))
+        && (!('completionPopupTitle' in data) || (data.completionPopupTitle is string && data.completionPopupTitle.size() <= 160))
+        && (!('completionPopupText' in data) || (data.completionPopupText is string && data.completionPopupText.size() <= 2000))
+        && (!('completionPopupTrigger' in data) || isValidPopupTrigger(data.completionPopupTrigger))
         && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 10000
         && data.passingScore is number && data.passingScore >= 1 && data.passingScore <= 100
         && data.questions is list && data.questions.size() <= 50
@@ -284,7 +323,17 @@ service cloud.firestore {
     // Training Videos
     match /videos/{videoId} {
       allow get: if isValidId(videoId) && (isAdmin() || (isSignedIn() && hasVideoAccess(existing())));
-      allow list: if isAdmin() || (isSignedIn() && hasVideoAccess(existing()));
+      allow list: if isAdmin()
+        || (isSignedIn() && userEmail() in existing().customEmails)
+        || (isSignedIn() && hasTeamAccessRecord() && (
+          (existing().segment == 'operations' && teamAccessData().operationsAccess == true) ||
+          (existing().segment == 'sales' && teamAccessData().salesAccess == true) ||
+          (existing().segment == 'both' && (teamAccessData().operationsAccess == true || teamAccessData().salesAccess == true)) ||
+          (existing().segment == 'custom' && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true) ||
+          ('operations' in existing().audiences && teamAccessData().operationsAccess == true) ||
+          ('sales' in existing().audiences && teamAccessData().salesAccess == true) ||
+          ('custom' in existing().audiences && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true)
+        ));
       allow create: if isAdmin()
         && isValidId(videoId)
         && isValidTrainingVideo(incoming())
@@ -294,7 +343,7 @@ service cloud.firestore {
       allow update: if isAdmin()
         && isValidId(videoId)
         && isValidTrainingVideo(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'onboardingStage', 'customEmails', 'orderIndex', 'passingScore', 'questions', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'orderIndex', 'passingScore', 'questions', 'updatedAt'])
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;

@@ -4,23 +4,33 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Download,
   ExternalLink,
+  FileText,
   HelpCircle,
   Lock,
+  MessageSquareText,
   Play,
   RotateCcw,
+  X,
 } from 'lucide-react';
 import {
+  getVideoOrderForTrack,
   normalizeEmail,
   recordVideoOpen,
   recordWatchHeartbeat,
-  sortTrainingVideos,
+  sortTrainingVideosForTrack,
   submitQuestionnaireAttempt,
+  videoBelongsToTrack,
   type QuizSubmissionResult,
 } from '../services/firestoreService';
 import type { OnboardingStage, TrackSegment, TrainingVideo, UserVideoProgress } from '../types';
-import { getDriveExternalUrl, getDrivePreviewUrl } from '../utils/drive';
-import { formatSegmentLabel, formatStageLabel } from './VideoUploadManager';
+import {
+  getDriveExternalUrl,
+  getDrivePreviewUrl,
+  resolvePdfActionUrls,
+} from '../utils/drive';
+import { formatStageLabel, formatVideoAudiencesSummary } from './VideoUploadManager';
 
 interface TrainingTrackViewProps {
   track: TrackSegment;
@@ -47,17 +57,8 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const userEmail = normalizeEmail(user.email ?? '');
 
   const trackVideos = useMemo(() => {
-    const filtered = videos.filter((v) => {
-      if (track === 'operations') return v.segment === 'operations' || v.segment === 'both';
-      if (track === 'sales') return v.segment === 'sales' || v.segment === 'both';
-      // Custom Audience window
-      if (v.segment === 'custom') return true;
-      if (v.segment === 'custom_list') {
-        return isAdmin || v.customEmails.includes(userEmail);
-      }
-      return false;
-    });
-    return sortTrainingVideos(filtered);
+    const filtered = videos.filter((v) => videoBelongsToTrack(v, track, userEmail, isAdmin));
+    return sortTrainingVideosForTrack(filtered, track);
   }, [videos, track, isAdmin, userEmail]);
 
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
@@ -66,6 +67,8 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const [submittingQuiz, setSubmittingQuiz] = useState<boolean>(false);
   const [quizResult, setQuizResult] = useState<QuizSubmissionResult | null>(null);
   const [quizError, setQuizError] = useState<string | null>(null);
+  const [completionModalOpen, setCompletionModalOpen] = useState<boolean>(false);
+  const [completionModalSource, setCompletionModalSource] = useState<'quiz' | 'video'>('quiz');
 
   // Determine unlocked status per module sequentially (Before Onboarding -> After Onboarding)
   const unlockedMap = useMemo(() => {
@@ -112,6 +115,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     setSelectedAnswers({});
     setQuizResult(null);
     setQuizError(null);
+    setCompletionModalOpen(false);
   }, [selectedVideoId]);
 
   // Record video_open once per video selection and send watch heartbeats every 15s
@@ -167,6 +171,20 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         ? 'Sales Training Window'
         : 'Custom Audience Training Window';
 
+  const activeHasPopupContent = Boolean(
+    activeVideo &&
+      (activeVideo.completionPopupText.trim().length > 0 || activeVideo.pdfResources.length > 0),
+  );
+
+  const activeShowsWatchPopupButton = Boolean(
+    activeVideo &&
+      activeHasPopupContent &&
+      (activeVideo.completionPopupTrigger === 'after_video_watch' ||
+        activeVideo.completionPopupTrigger === 'both'),
+  );
+
+  const isActivePassed = Boolean(quizResult ? quizResult.passed : activeProgress?.passed);
+
   const handleSelectOption = (questionIndex: number, optionIndex: number) => {
     setSelectedAnswers((prev) => ({ ...prev, [questionIndex]: optionIndex }));
     setQuizError(null);
@@ -191,6 +209,18 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     try {
       const result = await submitQuestionnaireAttempt(user, activeVideo, selectedAnswers);
       setQuizResult(result);
+
+      const shouldPopupOnPass =
+        result.passed &&
+        (activeVideo.completionPopupTrigger === 'after_quiz_pass' ||
+          activeVideo.completionPopupTrigger === 'both') &&
+        (activeVideo.completionPopupText.trim().length > 0 ||
+          activeVideo.pdfResources.length > 0);
+
+      if (shouldPopupOnPass) {
+        setCompletionModalSource('quiz');
+        setCompletionModalOpen(true);
+      }
     } catch (err) {
       setQuizError(err instanceof Error ? err.message : 'Unable to submit questionnaire.');
     } finally {
@@ -311,6 +341,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                 <div className="divide-y divide-slate-100">
                   {group.items.map((video) => {
                     const globalIdx = trackVideos.findIndex((v) => v.id === video.id);
+                    const trackOrderNum = getVideoOrderForTrack(video, track);
                     const unlocked = Boolean(unlockedMap[video.id]);
                     const prog = progressMap[video.id];
                     const isPassed = Boolean(prog?.passed);
@@ -346,7 +377,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-mono text-xs text-slate-500 tabular-nums">
-                              Level {String(globalIdx + 1).padStart(2, '0')}
+                              Level {String(globalIdx + 1).padStart(2, '0')} · #{trackOrderNum}
                             </span>
                             <span
                               className={`text-xs font-medium whitespace-nowrap ${
@@ -369,7 +400,9 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                           </p>
                           <p className="text-xs text-slate-500 mt-0.5">
                             {video.questions.length} questions · Pass {video.passingScore}%
-                            {video.segment === 'both' ? ' · Shared' : ''}
+                            {video.pdfResources.length > 0
+                              ? ` · ${video.pdfResources.length} PDF${video.pdfResources.length === 1 ? '' : 's'}`
+                              : ''}
                           </p>
                         </div>
                       </button>
@@ -381,7 +414,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
           </div>
         </aside>
 
-        {/* Right: Video Player & Questionnaire */}
+        {/* Right: Video Player, Optional PDFs & Questionnaire */}
         {activeVideo && (
           <div className="lg:col-span-8 space-y-6">
             {/* Video Player Surface */}
@@ -390,14 +423,17 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                     <span className="font-mono tabular-nums">
-                      Level {String(activeVideoIndex + 1).padStart(2, '0')}
+                      Level {String(activeVideoIndex + 1).padStart(2, '0')} · Order #
+                      {getVideoOrderForTrack(activeVideo, track)}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="font-medium text-[#0D2C45]">
                       {formatStageLabel(activeVideo.onboardingStage)}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span>{formatSegmentLabel(activeVideo.segment, activeVideo.customEmails)}</span>
+                    <span className="truncate max-w-xs">
+                      {formatVideoAudiencesSummary(activeVideo)}
+                    </span>
                     {activeProgress && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -439,6 +475,85 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                   {activeVideo.description}
                 </div>
               )}
+
+              {/* Post-Watch Popup Action Bar (when configured for after_video_watch or both) */}
+              {activeShowsWatchPopupButton && (
+                <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs text-slate-600 flex items-center gap-1.5">
+                    <MessageSquareText className="w-4 h-4 text-[#1F6E82]" />
+                    <span>
+                      Finished watching this video? Open the trainer&apos;s post-video notes and
+                      downloads.
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompletionModalSource('video');
+                      setCompletionModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <span>I&apos;ve Finished Watching — View Notes</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Optional Reference PDF Downloads */}
+              {activeVideo.pdfResources.length > 0 && (
+                <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/50 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                      <FileText className="w-4 h-4 text-[#1F6E82]" />
+                      <span>Downloadable Reference PDFs</span>
+                    </h3>
+                    <span className="font-mono text-xs text-slate-500 tabular-nums">
+                      {activeVideo.pdfResources.length} file
+                      {activeVideo.pdfResources.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {activeVideo.pdfResources.map((pdf, idx) => {
+                      const urls = resolvePdfActionUrls(pdf.url);
+                      return (
+                        <div
+                          key={`${pdf.url}-${idx}`}
+                          className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-900 truncate">
+                              {pdf.title}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {urls.isDriveLink ? 'Google Drive PDF' : 'PDF Document'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={urls.viewUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 transition-colors"
+                            >
+                              View
+                            </a>
+                            <a
+                              href={urls.downloadUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              download
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-[#0D2C45] rounded hover:bg-[#143d5e] transition-colors"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Download</span>
+                            </a>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Questionnaire Assessment Panel */}
@@ -468,7 +583,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
               {(quizResult || activeProgress?.passed) && (
                 <div
                   className={`mb-6 p-4 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-                    (quizResult ? quizResult.passed : activeProgress?.passed)
+                    isActivePassed
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                       : 'bg-amber-50 border-amber-200 text-amber-900'
                   }`}
@@ -482,7 +597,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                         : `Module Completed (Best Score: ${activeProgress?.bestScore ?? 100}%)`}
                     </p>
                     <p className="text-xs mt-0.5 opacity-90">
-                      {(quizResult ? quizResult.passed : activeProgress?.passed)
+                      {isActivePassed
                         ? nextVideo
                           ? `Next level unlocked: ${nextVideo.title}`
                           : 'You have completed all modules currently in this track.'
@@ -490,7 +605,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {quizResult && !quizResult.passed && (
                       <button
                         type="button"
@@ -501,7 +616,20 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                         <span>Retake</span>
                       </button>
                     )}
-                    {(quizResult ? quizResult.passed : activeProgress?.passed) && nextVideo && (
+                    {isActivePassed && activeHasPopupContent && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompletionModalSource('quiz');
+                          setCompletionModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white border border-emerald-300 text-emerald-900 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <MessageSquareText className="w-3.5 h-3.5" />
+                        <span>View Notes &amp; PDFs</span>
+                      </button>
+                    )}
+                    {isActivePassed && nextVideo && (
                       <button
                         type="button"
                         onClick={() => setSelectedVideoId(nextVideo.id)}
@@ -578,6 +706,123 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Post-Watch / Post-Quiz Completion Popup Modal */}
+      {completionModalOpen && activeVideo && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => setCompletionModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-xl max-w-xl w-full max-h-[85vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#1F6E82]">
+                    {completionModalSource === 'quiz'
+                      ? 'Assessment Cleared'
+                      : 'Post-Video Notes & Resources'}
+                  </p>
+                  <h2 className="text-base font-bold text-slate-900 mt-0.5">
+                    {activeVideo.completionPopupTitle.trim() || activeVideo.title}
+                  </h2>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCompletionModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-900 cursor-pointer"
+                aria-label="Close popup"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5">
+              {activeVideo.completionPopupText.trim().length > 0 && (
+                <div className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
+                  {activeVideo.completionPopupText}
+                </div>
+              )}
+
+              {activeVideo.pdfResources.length > 0 && (
+                <div className="space-y-2.5 pt-2 border-t border-slate-100">
+                  <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                    <FileText className="w-4 h-4 text-[#1F6E82]" />
+                    <span>Downloadable PDF Resources</span>
+                  </h3>
+                  <div className="space-y-2">
+                    {activeVideo.pdfResources.map((pdf, idx) => {
+                      const urls = resolvePdfActionUrls(pdf.url);
+                      return (
+                        <div
+                          key={`${pdf.url}-modal-${idx}`}
+                          className="border border-slate-200 rounded-lg px-4 py-3 flex items-center justify-between gap-3 bg-slate-50/70"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-slate-900 truncate">
+                              {pdf.title}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {urls.isDriveLink ? 'Google Drive PDF' : 'PDF Download'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <a
+                              href={urls.viewUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors"
+                            >
+                              View
+                            </a>
+                            <a
+                              href={urls.downloadUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              download
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Download PDF</span>
+                            </a>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setCompletionModalOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+              {isActivePassed && nextVideo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompletionModalOpen(false);
+                    setSelectedVideoId(nextVideo.id);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer"
+                >
+                  <span>Continue to Next Video</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

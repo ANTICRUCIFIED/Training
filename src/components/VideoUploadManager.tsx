@@ -1,32 +1,47 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Download,
   Edit3,
   FileSpreadsheet,
+  FileText,
   Film,
+  MessageSquareText,
   Plus,
   Search,
   Trash2,
   Upload,
   Users,
+  X,
 } from 'lucide-react';
 import {
   createTrainingVideo,
   deleteTrainingVideo,
+  findOrderClashes,
+  getVideoOrderForTrack,
   isValidEmail,
   normalizeEmail,
+  shiftConflictingVideosDown,
+  sortTrainingVideosForTrack,
   updateTrainingVideo,
+  videoUsesCustomTrack,
+  type OrderClash,
+  type SaveVideoInput,
 } from '../services/firestoreService';
 import {
   BLUEPRINT_LIMITS,
+  type CompletionPopupTrigger,
   type OnboardingStage,
+  type PdfResource,
   type QuizQuestion,
   type Segment,
   type TeamAccessRecord,
+  type TrackOrdersMap,
+  type TrackSegment,
   type TrainingVideo,
 } from '../types';
-import { extractDriveFileId, getDrivePreviewUrl } from '../utils/drive';
+import { extractDriveFileId, getDrivePreviewUrl, resolvePdfActionUrls } from '../utils/drive';
 import {
   applyIndexMode,
   downloadQuestionnaireTemplate,
@@ -60,6 +75,46 @@ export function formatStageLabel(stage: OnboardingStage): string {
   return stage === 'post_onboarding' ? 'After Onboarding' : 'Before Onboarding';
 }
 
+export function formatVideoAudiencesSummary(video: TrainingVideo): string {
+  const parts: string[] = [];
+  if (video.audiences.includes('operations')) {
+    parts.push(`Ops (#${getVideoOrderForTrack(video, 'operations')})`);
+  }
+  if (video.audiences.includes('sales')) {
+    parts.push(`Sales (#${getVideoOrderForTrack(video, 'sales')})`);
+  }
+  if (video.audiences.includes('custom')) {
+    parts.push(`Custom Window (#${getVideoOrderForTrack(video, 'custom')})`);
+  }
+  if (video.customEmails.length > 0) {
+    const emailLabel = `${video.customEmails.length} email${video.customEmails.length === 1 ? '' : 's'}`;
+    if (video.audiences.includes('custom')) {
+      parts.push(`+${emailLabel}`);
+    } else {
+      parts.push(`Specific ${emailLabel} (#${getVideoOrderForTrack(video, 'custom')})`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : formatSegmentLabel(video.segment, video.customEmails);
+}
+
+function getNextOrderForTrack(
+  videos: TrainingVideo[],
+  onboardingStage: OnboardingStage,
+  track: TrackSegment,
+  excludeVideoId?: string | null,
+): number {
+  let maxOrd = 0;
+  for (const v of videos) {
+    if (excludeVideoId && v.id === excludeVideoId) continue;
+    if (v.onboardingStage !== onboardingStage) continue;
+    const inTrack = track === 'custom' ? videoUsesCustomTrack(v) : v.audiences.includes(track);
+    if (!inTrack) continue;
+    const ord = getVideoOrderForTrack(v, track);
+    if (ord > maxOrd) maxOrd = ord;
+  }
+  return maxOrd + 1;
+}
+
 export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   videos,
   teamAccessList,
@@ -69,17 +124,50 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [driveUrl, setDriveUrl] = useState('');
-  const [segment, setSegment] = useState<Segment>('operations');
   const [onboardingStage, setOnboardingStage] = useState<OnboardingStage>('pre_onboarding');
-  const [customEmailsText, setCustomEmailsText] = useState('');
-  const [orderIndex, setOrderIndex] = useState<number>(() => videos.length + 1);
   const [passingScore, setPassingScore] = useState<number>(70);
 
+  // Per-window audience toggles & independent order numbers
+  const [includeOps, setIncludeOps] = useState<boolean>(true);
+  const [includeSales, setIncludeSales] = useState<boolean>(false);
+  const [includeCustomWindow, setIncludeCustomWindow] = useState<boolean>(false);
+  const [includeSpecificEmails, setIncludeSpecificEmails] = useState<boolean>(false);
+
+  const [opsOrder, setOpsOrder] = useState<number>(() =>
+    getNextOrderForTrack(videos, 'pre_onboarding', 'operations'),
+  );
+  const [salesOrder, setSalesOrder] = useState<number>(() =>
+    getNextOrderForTrack(videos, 'pre_onboarding', 'sales'),
+  );
+  const [customOrder, setCustomOrder] = useState<number>(() =>
+    getNextOrderForTrack(videos, 'pre_onboarding', 'custom'),
+  );
+  const [customEmailsText, setCustomEmailsText] = useState('');
+
+  // Optional PDF downloads
+  const [pdfResources, setPdfResources] = useState<PdfResource[]>([]);
+  const [newPdfTitle, setNewPdfTitle] = useState('');
+  const [newPdfUrl, setNewPdfUrl] = useState('');
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  // Optional Post-Watch / Post-Quiz Completion Popup
+  const [completionPopupTitle, setCompletionPopupTitle] = useState('');
+  const [completionPopupText, setCompletionPopupText] = useState('');
+  const [completionPopupTrigger, setCompletionPopupTrigger] =
+    useState<CompletionPopupTrigger>('after_quiz_pass');
+
+  // Questionnaire state
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
   const [rawExcelRows, setRawExcelRows] = useState<ParsedExcelResult['rawRows'] | null>(null);
   const [indexMode, setIndexMode] = useState<IndexMode>('one-based');
   const [excelWarnings, setExcelWarnings] = useState<string[]>([]);
   const [excelFileName, setExcelFileName] = useState<string | null>(null);
+
+  // Order clash popup modal state
+  const [clashModal, setClashModal] = useState<{
+    payload: SaveVideoInput;
+    clashes: OrderClash[];
+  } | null>(null);
 
   const [showPreviewEmbed, setShowPreviewEmbed] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -87,7 +175,10 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     null,
   );
 
-  const [segmentFilter, setSegmentFilter] = useState<'all' | 'operations' | 'sales' | 'both' | 'custom'>('all');
+  // Library filters
+  const [segmentFilter, setSegmentFilter] = useState<
+    'all' | 'operations' | 'sales' | 'both' | 'custom'
+  >('all');
   const [stageFilter, setStageFilter] = useState<'all' | OnboardingStage>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -116,36 +207,125 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     return { valid, invalid };
   }, [customEmailsText]);
 
+  const usesCustomTrack = includeCustomWindow || includeSpecificEmails;
+
+  // Live per-window clash detection while typing
+  const liveClashes = useMemo(() => {
+    const audiences: TrackSegment[] = [];
+    const trackOrders: TrackOrdersMap = {};
+    if (includeOps) {
+      audiences.push('operations');
+      trackOrders.operations = opsOrder;
+    }
+    if (includeSales) {
+      audiences.push('sales');
+      trackOrders.sales = salesOrder;
+    }
+    if (includeCustomWindow) {
+      audiences.push('custom');
+    }
+    if (usesCustomTrack) {
+      trackOrders.custom = customOrder;
+    }
+
+    return findOrderClashes(
+      videos,
+      {
+        onboardingStage,
+        audiences,
+        customEmails: includeSpecificEmails
+          ? parsedCustomEmails.valid.length > 0
+            ? parsedCustomEmails.valid
+            : ['placeholder@racforge.com']
+          : [],
+        trackOrders,
+      },
+      editingId,
+    );
+  }, [
+    videos,
+    onboardingStage,
+    includeOps,
+    includeSales,
+    includeCustomWindow,
+    includeSpecificEmails,
+    usesCustomTrack,
+    opsOrder,
+    salesOrder,
+    customOrder,
+    parsedCustomEmails.valid,
+    editingId,
+  ]);
+
+  const opsClashes = useMemo(
+    () => liveClashes.filter((c) => c.track === 'operations'),
+    [liveClashes],
+  );
+  const salesClashes = useMemo(
+    () => liveClashes.filter((c) => c.track === 'sales'),
+    [liveClashes],
+  );
+  const customClashes = useMemo(
+    () => liveClashes.filter((c) => c.track === 'custom'),
+    [liveClashes],
+  );
+
   const filteredVideos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return videos.filter((v) => {
-      if (segmentFilter === 'custom') {
-        if (v.segment !== 'custom' && v.segment !== 'custom_list') return false;
-      } else if (segmentFilter !== 'all' && v.segment !== segmentFilter) {
+    const list = videos.filter((v) => {
+      if (segmentFilter === 'operations' && !v.audiences.includes('operations')) return false;
+      if (segmentFilter === 'sales' && !v.audiences.includes('sales')) return false;
+      if (
+        segmentFilter === 'both' &&
+        !(v.audiences.includes('operations') && v.audiences.includes('sales'))
+      ) {
         return false;
       }
+      if (segmentFilter === 'custom' && !videoUsesCustomTrack(v)) return false;
       if (stageFilter !== 'all' && v.onboardingStage !== stageFilter) return false;
       if (q && !v.title.toLowerCase().includes(q)) return false;
       return true;
     });
+
+    if (segmentFilter === 'operations' || segmentFilter === 'sales' || segmentFilter === 'custom') {
+      return sortTrainingVideosForTrack(list, segmentFilter);
+    }
+    return list;
   }, [videos, segmentFilter, stageFilter, searchQuery]);
 
-  const resetForm = () => {
+  const resetForm = (nextVideos: TrainingVideo[] = videos) => {
     setEditingId(null);
     setTitle('');
     setDescription('');
     setDriveUrl('');
-    setSegment('operations');
     setOnboardingStage('pre_onboarding');
-    setCustomEmailsText('');
-    setOrderIndex(videos.length + 1);
     setPassingScore(70);
+
+    setIncludeOps(true);
+    setIncludeSales(false);
+    setIncludeCustomWindow(false);
+    setIncludeSpecificEmails(false);
+    setOpsOrder(getNextOrderForTrack(nextVideos, 'pre_onboarding', 'operations'));
+    setSalesOrder(getNextOrderForTrack(nextVideos, 'pre_onboarding', 'sales'));
+    setCustomOrder(getNextOrderForTrack(nextVideos, 'pre_onboarding', 'custom'));
+    setCustomEmailsText('');
+
+    setPdfResources([]);
+    setNewPdfTitle('');
+    setNewPdfUrl('');
+    setPdfError(null);
+
+    setCompletionPopupTitle('');
+    setCompletionPopupText('');
+    setCompletionPopupTrigger('after_quiz_pass');
+
     setQuestions([]);
     setRawExcelRows(null);
     setIndexMode('one-based');
     setExcelWarnings([]);
     setExcelFileName(null);
     setShowPreviewEmbed(false);
+    setClashModal(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -154,23 +334,138 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     setTitle(video.title);
     setDescription(video.description);
     setDriveUrl(video.driveUrl);
-    setSegment(video.segment);
     setOnboardingStage(video.onboardingStage);
-    setCustomEmailsText(video.customEmails.join(', '));
-    setOrderIndex(video.orderIndex);
     setPassingScore(video.passingScore);
+
+    const hasOps = video.audiences.includes('operations');
+    const hasSales = video.audiences.includes('sales');
+    const hasCustomWin = video.audiences.includes('custom');
+    const hasEmails = video.customEmails.length > 0;
+
+    setIncludeOps(hasOps);
+    setIncludeSales(hasSales);
+    setIncludeCustomWindow(hasCustomWin);
+    setIncludeSpecificEmails(hasEmails);
+
+    setOpsOrder(
+      hasOps
+        ? getVideoOrderForTrack(video, 'operations')
+        : getNextOrderForTrack(videos, video.onboardingStage, 'operations', video.id),
+    );
+    setSalesOrder(
+      hasSales
+        ? getVideoOrderForTrack(video, 'sales')
+        : getNextOrderForTrack(videos, video.onboardingStage, 'sales', video.id),
+    );
+    setCustomOrder(
+      hasCustomWin || hasEmails
+        ? getVideoOrderForTrack(video, 'custom')
+        : getNextOrderForTrack(videos, video.onboardingStage, 'custom', video.id),
+    );
+    setCustomEmailsText(video.customEmails.join(', '));
+
+    setPdfResources(video.pdfResources ?? []);
+    setNewPdfTitle('');
+    setNewPdfUrl('');
+    setPdfError(null);
+
+    setCompletionPopupTitle(video.completionPopupTitle ?? '');
+    setCompletionPopupText(video.completionPopupText ?? '');
+    setCompletionPopupTrigger(video.completionPopupTrigger ?? 'after_quiz_pass');
+
     setQuestions(video.questions);
     setRawExcelRows(null);
     setExcelWarnings([]);
     setExcelFileName(null);
+    setClashModal(null);
     setFormMessage(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleToggleOps = () => {
+    setIncludeOps((prev) => {
+      const next = !prev;
+      if (next && !editingId) {
+        setOpsOrder(getNextOrderForTrack(videos, onboardingStage, 'operations', editingId));
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSales = () => {
+    setIncludeSales((prev) => {
+      const next = !prev;
+      if (next && !editingId) {
+        setSalesOrder(getNextOrderForTrack(videos, onboardingStage, 'sales', editingId));
+      }
+      return next;
+    });
+  };
+
+  const handleToggleCustomWindow = () => {
+    setIncludeCustomWindow((prev) => {
+      const next = !prev;
+      if (next && !includeSpecificEmails && !editingId) {
+        setCustomOrder(getNextOrderForTrack(videos, onboardingStage, 'custom', editingId));
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSpecificEmails = () => {
+    setIncludeSpecificEmails((prev) => {
+      const next = !prev;
+      if (next && !includeCustomWindow && !editingId) {
+        setCustomOrder(getNextOrderForTrack(videos, onboardingStage, 'custom', editingId));
+      }
+      return next;
+    });
+  };
+
+  const handleStageChange = (nextStage: OnboardingStage) => {
+    setOnboardingStage(nextStage);
+    if (!editingId) {
+      setOpsOrder(getNextOrderForTrack(videos, nextStage, 'operations'));
+      setSalesOrder(getNextOrderForTrack(videos, nextStage, 'sales'));
+      setCustomOrder(getNextOrderForTrack(videos, nextStage, 'custom'));
+    }
   };
 
   const handleQuickAddCustomEmail = (email: string) => {
     const existing = new Set(parsedCustomEmails.valid);
     if (existing.has(email)) return;
     setCustomEmailsText((prev) => (prev.trim() ? `${prev.trim()}, ${email}` : email));
+  };
+
+  const handleAddPdfResource = () => {
+    setPdfError(null);
+    const trimmedTitle = newPdfTitle.trim();
+    const trimmedUrl = newPdfUrl.trim();
+    if (!trimmedTitle) {
+      setPdfError('Enter a title for the PDF download (e.g., SOP Checklist).');
+      return;
+    }
+    if (!trimmedUrl.startsWith('https://') || trimmedUrl.length < 10) {
+      setPdfError('Enter a valid HTTPS link (e.g., Google Drive PDF sharing link or https://...pdf).');
+      return;
+    }
+    if (pdfResources.length >= BLUEPRINT_LIMITS.MAX_PDF_RESOURCES) {
+      setPdfError(`Maximum ${BLUEPRINT_LIMITS.MAX_PDF_RESOURCES} PDF downloads allowed per module.`);
+      return;
+    }
+    setPdfResources((prev) => [
+      ...prev,
+      {
+        title: trimmedTitle.slice(0, BLUEPRINT_LIMITS.PDF_TITLE_MAX),
+        url: trimmedUrl.slice(0, BLUEPRINT_LIMITS.PDF_URL_MAX),
+      },
+    ]);
+    setNewPdfTitle('');
+    setNewPdfUrl('');
+  };
+
+  const handleRemovePdfResource = (idx: number) => {
+    setPdfResources((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleExcelUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -217,6 +512,42 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     ]);
   };
 
+  const executeSave = async (
+    payload: SaveVideoInput,
+    shiftClashes?: OrderClash[],
+  ) => {
+    setSaving(true);
+    setFormMessage(null);
+    try {
+      if (shiftClashes && shiftClashes.length > 0) {
+        await shiftConflictingVideosDown(videos, payload.onboardingStage, shiftClashes, editingId);
+      }
+
+      if (editingId) {
+        await updateTrainingVideo(editingId, payload);
+        setFormMessage({
+          type: 'success',
+          text: `Updated module "${payload.title}"${shiftClashes && shiftClashes.length > 0 ? ' and shifted conflicting video orders down by +1' : ''}.`,
+        });
+      } else {
+        await createTrainingVideo(payload, adminUid);
+        setFormMessage({
+          type: 'success',
+          text: `Published "${payload.title}" (${formatStageLabel(payload.onboardingStage)})${shiftClashes && shiftClashes.length > 0 ? ' and shifted conflicting video orders down by +1' : ''}.`,
+        });
+      }
+      resetForm();
+    } catch (err) {
+      setFormMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to save training video.',
+      });
+    } finally {
+      setSaving(false);
+      setClashModal(null);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormMessage(null);
@@ -234,11 +565,19 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
       return;
     }
 
-    if (segment === 'custom_list') {
+    if (!includeOps && !includeSales && !includeCustomWindow && !includeSpecificEmails) {
+      setFormMessage({
+        type: 'error',
+        text: 'Select at least one audience window (Operations, Sales, Custom Audience Window, or Specific Email IDs).',
+      });
+      return;
+    }
+
+    if (includeSpecificEmails) {
       if (parsedCustomEmails.valid.length === 0) {
         setFormMessage({
           type: 'error',
-          text: 'Enter at least one valid email address for Specific Custom Audience access.',
+          text: 'Enter at least one valid email address in Specific Email IDs (or uncheck Specific Email IDs).',
         });
         return;
       }
@@ -251,40 +590,47 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
       }
     }
 
-    setSaving(true);
-    try {
-      const payload = {
-        title: title.trim(),
-        description: description.trim(),
-        driveUrl: driveUrl.trim(),
-        driveFileId: extractedDriveId,
-        segment,
-        onboardingStage,
-        customEmails: segment === 'custom_list' ? parsedCustomEmails.valid : [],
-        orderIndex,
-        passingScore,
-        questions,
-      };
-
-      if (editingId) {
-        await updateTrainingVideo(editingId, payload);
-        setFormMessage({ type: 'success', text: `Updated module "${title.trim()}".` });
-      } else {
-        await createTrainingVideo(payload, adminUid);
-        setFormMessage({
-          type: 'success',
-          text: `Published "${title.trim()}" (${formatStageLabel(onboardingStage)}) with ${questions.length} questionnaire item(s).`,
-        });
-      }
-      resetForm();
-    } catch (err) {
-      setFormMessage({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to save training video.',
-      });
-    } finally {
-      setSaving(false);
+    const audiences: TrackSegment[] = [];
+    const trackOrders: TrackOrdersMap = {};
+    if (includeOps) {
+      audiences.push('operations');
+      trackOrders.operations = Math.max(0, Math.min(10000, Math.trunc(Number(opsOrder) || 1)));
     }
+    if (includeSales) {
+      audiences.push('sales');
+      trackOrders.sales = Math.max(0, Math.min(10000, Math.trunc(Number(salesOrder) || 1)));
+    }
+    if (includeCustomWindow) {
+      audiences.push('custom');
+    }
+    if (usesCustomTrack) {
+      trackOrders.custom = Math.max(0, Math.min(10000, Math.trunc(Number(customOrder) || 1)));
+    }
+
+    const payload: SaveVideoInput = {
+      title: title.trim(),
+      description: description.trim(),
+      driveUrl: driveUrl.trim(),
+      driveFileId: extractedDriveId,
+      audiences,
+      trackOrders,
+      onboardingStage,
+      customEmails: includeSpecificEmails ? parsedCustomEmails.valid : [],
+      pdfResources,
+      completionPopupTitle: completionPopupTitle.trim(),
+      completionPopupText: completionPopupText.trim(),
+      completionPopupTrigger,
+      passingScore,
+      questions,
+    };
+
+    const clashes = findOrderClashes(videos, payload, editingId);
+    if (clashes.length > 0) {
+      setClashModal({ payload, clashes });
+      return;
+    }
+
+    await executeSave(payload);
   };
 
   const handleDelete = async (video: TrainingVideo) => {
@@ -299,8 +645,6 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     }
   };
 
-  const isCustomSegment = segment === 'custom' || segment === 'custom_list';
-
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -309,8 +653,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
             {editingId ? 'Edit Training Module' : 'Upload Training Video & Questionnaire'}
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Paste a Google Drive link, assign Before/After Onboarding stage and audience access, and
-            attach an Excel questionnaire.
+            Assign any combination of Operations, Sales, Custom Window, or Specific Email IDs with
+            independent per-window order numbers, optional PDF downloads, and completion popups.
           </p>
         </div>
 
@@ -342,8 +686,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left 7 cols: Video Details */}
-          <div className="lg:col-span-7 space-y-4">
+          {/* Left 7 cols: Video Details & Multi-Window Ordering */}
+          <div className="lg:col-span-7 space-y-5">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
                 Video Name *
@@ -381,7 +725,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                 value={driveUrl}
                 onChange={(e) => setDriveUrl(e.target.value)}
                 placeholder="https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view"
-                className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white font-mono text-xs"
+                className="w-full px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white font-mono text-xs"
               />
               <p className="text-xs text-slate-500 mt-1">
                 {driveUrl.trim()
@@ -412,14 +756,14 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                 maxLength={BLUEPRINT_LIMITS.DESCRIPTION_MAX}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="Key takeaways or instructions for this training video..."
+                placeholder="Key takeaways or instructions displayed under the video player..."
                 className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
               />
             </div>
 
-            {/* Stage + Order + Passing Score */}
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 pt-1">
-              <div className="sm:col-span-6">
+            {/* Stage + Passing Score */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
+              <div className="sm:col-span-8">
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Onboarding Stage *
                 </label>
@@ -433,7 +777,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setOnboardingStage(opt.id)}
+                      onClick={() => handleStageChange(opt.id)}
                       className={`py-1.5 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                         onboardingStage === opt.id
                           ? 'bg-white text-slate-900 shadow-sm'
@@ -446,21 +790,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                 </div>
               </div>
 
-              <div className="sm:col-span-3">
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Level / Order
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={10000}
-                  value={orderIndex}
-                  onChange={(e) => setOrderIndex(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
-                />
-              </div>
-
-              <div className="sm:col-span-3">
+              <div className="sm:col-span-4">
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Pass Score (%)
                 </label>
@@ -475,113 +805,225 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
               </div>
             </div>
 
-            {/* Audience Access */}
-            <div className="space-y-3 pt-1">
-              <label className="block text-xs font-medium text-slate-700">
-                Audience Access *
-              </label>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg">
-                {(
-                  [
-                    { id: 'operations', label: 'Operations' },
-                    { id: 'sales', label: 'Sales' },
-                    { id: 'both', label: 'Ops & Sales' },
-                    { id: 'custom', label: 'Custom Audience' },
-                  ] as const
-                ).map((opt) => {
-                  const active =
-                    opt.id === 'custom' ? isCustomSegment : segment === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() =>
-                        setSegment(
-                          opt.id === 'custom'
-                            ? segment === 'custom_list'
-                              ? 'custom_list'
-                              : 'custom'
-                            : opt.id,
-                        )
-                      }
-                      className={`py-1.5 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                        active
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+            {/* Per-Window Audience & Independent Order Numbers */}
+            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/70 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-[#1F6E82]" />
+                    <span>Audience Windows &amp; Per-Window Video Order *</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Enable one or more windows and choose an independent order number for each
+                    window within {formatStageLabel(onboardingStage)}.
+                  </p>
+                </div>
               </div>
 
-              {isCustomSegment && (
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
-                      <Users className="w-3.5 h-3.5 text-[#1F6E82]" />
-                      <span>Custom Audience Scope</span>
-                    </span>
-                    <div className="flex items-center gap-1 p-0.5 bg-slate-200/80 rounded-md">
-                      <button
-                        type="button"
-                        onClick={() => setSegment('custom')}
-                        className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                          segment === 'custom'
-                            ? 'bg-white text-slate-900 shadow-sm'
-                            : 'text-slate-600'
-                        }`}
-                      >
-                        All Custom Window Members
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSegment('custom_list')}
-                        className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                          segment === 'custom_list'
-                            ? 'bg-white text-slate-900 shadow-sm'
-                            : 'text-slate-600'
-                        }`}
-                      >
-                        Specific Email IDs Only
-                      </button>
+              <div className="space-y-2.5">
+                {/* 1. Operations Window */}
+                <div
+                  className={`p-3 rounded-lg border transition-colors ${
+                    includeOps ? 'bg-white border-[#1F6E82]/50' : 'bg-white/60 border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={includeOps}
+                        onChange={handleToggleOps}
+                        className="w-4 h-4 accent-[#0D2C45] rounded cursor-pointer"
+                      />
+                      <div>
+                        <span className="text-xs font-semibold text-slate-900 block">
+                          Operations Window
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          Visible to authorized Operations team members
+                        </span>
+                      </div>
+                    </label>
+
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs text-slate-600 whitespace-nowrap">
+                        Ops Order #
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        disabled={!includeOps}
+                        value={opsOrder}
+                        onChange={(e) => setOpsOrder(Number(e.target.value))}
+                        className="w-20 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white disabled:opacity-40"
+                      />
+                    </div>
+                  </div>
+                  {includeOps && opsClashes.length > 0 && (
+                    <p className="mt-2 text-xs text-amber-800 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span>
+                        Order #{opsOrder} clashes in Operations with:{' '}
+                        <strong>
+                          {opsClashes.map((c) => `"${c.existingVideoTitle}"`).join(', ')}
+                        </strong>
+                      </span>
+                    </p>
+                  )}
+                </div>
+
+                {/* 2. Sales Window */}
+                <div
+                  className={`p-3 rounded-lg border transition-colors ${
+                    includeSales ? 'bg-white border-[#1F6E82]/50' : 'bg-white/60 border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={includeSales}
+                        onChange={handleToggleSales}
+                        className="w-4 h-4 accent-[#0D2C45] rounded cursor-pointer"
+                      />
+                      <div>
+                        <span className="text-xs font-semibold text-slate-900 block">
+                          Sales Window
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          Visible to approved Sales / BDM team members
+                        </span>
+                      </div>
+                    </label>
+
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs text-slate-600 whitespace-nowrap">
+                        Sales Order #
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        disabled={!includeSales}
+                        value={salesOrder}
+                        onChange={(e) => setSalesOrder(Number(e.target.value))}
+                        className="w-20 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white disabled:opacity-40"
+                      />
+                    </div>
+                  </div>
+                  {includeSales && salesClashes.length > 0 && (
+                    <p className="mt-2 text-xs text-amber-800 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span>
+                        Order #{salesOrder} clashes in Sales with:{' '}
+                        <strong>
+                          {salesClashes.map((c) => `"${c.existingVideoTitle}"`).join(', ')}
+                        </strong>
+                      </span>
+                    </p>
+                  )}
+                </div>
+
+                {/* 3. Custom Audience Window + Specific Email IDs */}
+                <div
+                  className={`p-3 rounded-lg border transition-colors space-y-3 ${
+                    usesCustomTrack
+                      ? 'bg-white border-[#1F6E82]/50'
+                      : 'bg-white/60 border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-2">
+                      <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={includeCustomWindow}
+                          onChange={handleToggleCustomWindow}
+                          className="w-4 h-4 accent-[#0D2C45] rounded cursor-pointer"
+                        />
+                        <div>
+                          <span className="text-xs font-semibold text-slate-900 block">
+                            Custom Audience Window (All Custom Members)
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Visible to everyone granted Custom Audience access
+                          </span>
+                        </div>
+                      </label>
+
+                      <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={includeSpecificEmails}
+                          onChange={handleToggleSpecificEmails}
+                          className="w-4 h-4 accent-[#0D2C45] rounded cursor-pointer"
+                        />
+                        <div>
+                          <span className="text-xs font-semibold text-slate-900 block">
+                            Specific Email ID(s)
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Assign standalone to particular email(s) or combine with windows above
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs text-slate-600 whitespace-nowrap">
+                        Custom Order #
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        disabled={!usesCustomTrack}
+                        value={customOrder}
+                        onChange={(e) => setCustomOrder(Number(e.target.value))}
+                        className="w-20 px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white disabled:opacity-40"
+                      />
                     </div>
                   </div>
 
-                  {segment === 'custom' ? (
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      Visible to every user authorized in the <strong>Custom Audience Window</strong>{' '}
-                      (outside Sales and Operations teams).
+                  {usesCustomTrack && customClashes.length > 0 && (
+                    <p className="text-xs text-amber-800 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span>
+                        Order #{customOrder} clashes in Custom Audience with:{' '}
+                        <strong>
+                          {customClashes.map((c) => `"${c.existingVideoTitle}"`).join(', ')}
+                        </strong>
+                      </span>
                     </p>
-                  ) : (
-                    <div className="space-y-2.5">
+                  )}
+
+                  {includeSpecificEmails && (
+                    <div className="pt-2 border-t border-slate-100 space-y-2">
                       <label className="block text-xs text-slate-600">
-                        Enter specific email IDs allowed to watch this video (up to{' '}
-                        {BLUEPRINT_LIMITS.MAX_CUSTOM_EMAILS}, comma or newline separated):
+                        Enter specific email ID(s) (up to {BLUEPRINT_LIMITS.MAX_CUSTOM_EMAILS},
+                        comma or newline separated):
                       </label>
                       <textarea
                         rows={2}
                         value={customEmailsText}
                         onChange={(e) => setCustomEmailsText(e.target.value)}
                         placeholder="e.g. qa.lead@racforge.com, partner@client.com"
-                        className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                        className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
                       />
-                      <div className="flex items-center justify-between text-xs text-slate-500">
-                        <span>
-                          {parsedCustomEmails.valid.length} valid email(s) selected
-                          {parsedCustomEmails.invalid.length > 0
-                            ? ` · ${parsedCustomEmails.invalid.length} invalid`
-                            : ''}
-                        </span>
+                      <div className="text-xs text-slate-500 font-mono tabular-nums">
+                        {parsedCustomEmails.valid.length} valid email(s)
+                        {parsedCustomEmails.invalid.length > 0
+                          ? ` · ${parsedCustomEmails.invalid.length} invalid`
+                          : ''}
                       </div>
                       {teamAccessList.length > 0 && (
-                        <div className="pt-1">
-                          <p className="text-xs text-slate-500 mb-1.5">
+                        <div>
+                          <p className="text-[11px] text-slate-500 mb-1.5">
                             Quick-add from authorized users:
                           </p>
                           <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-                            {teamAccessList.slice(0, 12).map((member) => {
+                            {teamAccessList.slice(0, 14).map((member) => {
                               const selected = parsedCustomEmails.valid.includes(member.email);
                               return (
                                 <button
@@ -605,105 +1047,250 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                     </div>
                   )}
                 </div>
-              )}
+              </div>
             </div>
           </div>
 
-          {/* Right 5 cols: Excel Questionnaire Uploader */}
-          <div className="lg:col-span-5 flex flex-col justify-between bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4">
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-2">
+          {/* Right 5 cols: Questionnaire + Optional PDFs + Completion Popup */}
+          <div className="lg:col-span-5 space-y-5">
+            {/* Excel Questionnaire Uploader */}
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+                    <span>Questionnaire Excel Upload</span>
+                  </h2>
+                  <span className="font-mono text-xs text-slate-500 tabular-nums">
+                    {questions.length} loaded
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed mb-3">
+                  Column 1: Question text · Columns 2–5: Four answer options · Column 6: Correct
+                  answer index.
+                </p>
+
+                <label className="flex flex-col items-center justify-center border border-dashed border-slate-300 bg-white rounded-lg p-4 text-center hover:border-[#1F6E82] transition-colors cursor-pointer">
+                  <Upload className="w-4 h-4 text-slate-500 mb-1.5" />
+                  <span className="text-xs font-medium text-slate-900">
+                    {excelFileName ? `Uploaded: ${excelFileName}` : 'Choose .xlsx, .xls, or .csv'}
+                  </span>
+                  <span className="text-[11px] text-slate-500 mt-0.5">
+                    Up to {BLUEPRINT_LIMITS.MAX_QUESTIONS} questions per video
+                  </span>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    onChange={handleExcelUpload}
+                    className="hidden"
+                  />
+                </label>
+
+                {rawExcelRows && (
+                  <div className="mt-3 pt-3 border-t border-slate-200 flex items-center justify-between gap-2">
+                    <span className="text-xs text-slate-600">Column 6 Index Format:</span>
+                    <div className="flex items-center gap-1 p-0.5 bg-slate-200 rounded-md">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleIndexMode('one-based')}
+                        className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                          indexMode === 'one-based'
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        1–4
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleIndexMode('zero-based')}
+                        className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                          indexMode === 'zero-based'
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        0–3
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {excelWarnings.length > 0 && (
+                  <div className="mt-3 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1">
+                    {excelWarnings.map((w, i) => (
+                      <p key={i}>{w}</p>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={handleAddManualQuestion}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Question Row</span>
+                </button>
+                {questions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuestions([]);
+                      setRawExcelRows(null);
+                      setExcelFileName(null);
+                    }}
+                    className="text-xs text-red-700 hover:underline cursor-pointer"
+                  >
+                    Clear All
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Optional PDF Downloads Builder */}
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                  <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
-                  <span>Questionnaire Excel Upload</span>
+                  <FileText className="w-4 h-4 text-[#1F6E82]" />
+                  <span>Optional PDF Downloads</span>
                 </h2>
                 <span className="font-mono text-xs text-slate-500 tabular-nums">
-                  {questions.length} loaded
+                  {pdfResources.length}/{BLUEPRINT_LIMITS.MAX_PDF_RESOURCES}
                 </span>
               </div>
-              <p className="text-xs text-slate-600 leading-relaxed mb-3">
-                Column 1: Question text · Columns 2–5: Four answer options · Column 6: Correct
-                answer index.
+              <p className="text-xs text-slate-600">
+                Attach reference PDFs (Google Drive PDF links auto-convert to direct download).
               </p>
 
-              <label className="flex flex-col items-center justify-center border border-dashed border-slate-300 bg-white rounded-lg p-5 text-center hover:border-[#1F6E82] transition-colors cursor-pointer">
-                <Upload className="w-5 h-5 text-slate-500 mb-2" />
-                <span className="text-xs font-medium text-slate-900">
-                  {excelFileName ? `Uploaded: ${excelFileName}` : 'Choose .xlsx, .xls, or .csv'}
-                </span>
-                <span className="text-xs text-slate-500 mt-0.5">
-                  Up to {BLUEPRINT_LIMITS.MAX_QUESTIONS} questions per video
-                </span>
+              <div className="space-y-2">
                 <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".xlsx,.xls,.csv"
-                  onChange={handleExcelUpload}
-                  className="hidden"
+                  type="text"
+                  maxLength={BLUEPRINT_LIMITS.PDF_TITLE_MAX}
+                  value={newPdfTitle}
+                  onChange={(e) => {
+                    setNewPdfTitle(e.target.value);
+                    setPdfError(null);
+                  }}
+                  placeholder="PDF Title (e.g., SOP Checklist PDF)"
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
                 />
-              </label>
-
-              {rawExcelRows && (
-                <div className="mt-3 pt-3 border-t border-slate-200 flex items-center justify-between gap-2">
-                  <span className="text-xs text-slate-600">Column 6 Index Format:</span>
-                  <div className="flex items-center gap-1 p-0.5 bg-slate-200 rounded-md">
-                    <button
-                      type="button"
-                      onClick={() => handleToggleIndexMode('one-based')}
-                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
-                        indexMode === 'one-based'
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600'
-                      }`}
-                    >
-                      1–4
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleIndexMode('zero-based')}
-                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
-                        indexMode === 'zero-based'
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600'
-                      }`}
-                    >
-                      0–3
-                    </button>
-                  </div>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    maxLength={BLUEPRINT_LIMITS.PDF_URL_MAX}
+                    value={newPdfUrl}
+                    onChange={(e) => {
+                      setNewPdfUrl(e.target.value);
+                      setPdfError(null);
+                    }}
+                    placeholder="https://drive.google.com/file/d/.../view"
+                    className="flex-1 px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddPdfResource}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add PDF</span>
+                  </button>
                 </div>
-              )}
+                {pdfError && <p className="text-xs text-red-700">{pdfError}</p>}
+              </div>
 
-              {excelWarnings.length > 0 && (
-                <div className="mt-3 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1">
-                  {excelWarnings.map((w, i) => (
-                    <p key={i}>{w}</p>
-                  ))}
+              {pdfResources.length > 0 && (
+                <div className="border border-slate-200 bg-white rounded-lg divide-y divide-slate-100">
+                  {pdfResources.map((pdf, idx) => {
+                    const resolved = resolvePdfActionUrls(pdf.url);
+                    return (
+                      <div
+                        key={`${pdf.url}-${idx}`}
+                        className="px-3 py-2 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-slate-900 truncate">{pdf.title}</p>
+                          <p className="text-[11px] text-slate-500 truncate font-mono">
+                            {resolved.isDriveLink ? 'Google Drive Direct PDF · ' : ''}
+                            {pdf.url}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePdfResource(idx)}
+                          className="p-1 text-slate-400 hover:text-red-700 cursor-pointer shrink-0"
+                          title="Remove PDF"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={handleAddManualQuestion}
-                className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Question Row</span>
-              </button>
-              {questions.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuestions([]);
-                    setRawExcelRows(null);
-                    setExcelFileName(null);
-                  }}
-                  className="text-xs text-red-700 hover:underline cursor-pointer"
-                >
-                  Clear All
-                </button>
-              )}
+            {/* Optional Post-Watch / Post-Quiz Popup Configuration */}
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <MessageSquareText className="w-4 h-4 text-[#1F6E82]" />
+                  <span>Optional Completion Popup Message</span>
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Display instructions, next steps, or downloadable PDFs in a popup after the quiz
+                  is passed or after watching the video.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  When to Show Popup
+                </label>
+                <div className="grid grid-cols-3 gap-1 p-1 bg-slate-200/70 rounded-lg">
+                  {(
+                    [
+                      { id: 'after_quiz_pass', label: 'After Quiz Pass' },
+                      { id: 'after_video_watch', label: 'After Video' },
+                      { id: 'both', label: 'Both' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setCompletionPopupTrigger(opt.id)}
+                      className={`py-1.5 px-2 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        completionPopupTrigger === opt.id
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <input
+                type="text"
+                maxLength={BLUEPRINT_LIMITS.POPUP_TITLE_MAX}
+                value={completionPopupTitle}
+                onChange={(e) => setCompletionPopupTitle(e.target.value)}
+                placeholder="Popup Heading (e.g., Module Cleared — Important Next Steps)"
+                className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+              />
+
+              <textarea
+                rows={3}
+                maxLength={BLUEPRINT_LIMITS.POPUP_TEXT_MAX}
+                value={completionPopupText}
+                onChange={(e) => setCompletionPopupText(e.target.value)}
+                placeholder="Optional text to show in the popup after clearing the quiz or finishing the video..."
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+              />
             </div>
           </div>
         </div>
@@ -802,7 +1389,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           {editingId && (
             <button
               type="button"
-              onClick={resetForm}
+              onClick={() => resetForm()}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
             >
               Cancel Edit
@@ -832,8 +1419,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
             <div>
               <h2 className="text-base font-semibold text-slate-900">Published Video Library</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Modules run sequentially: Before Onboarding levels first, then After Onboarding
-                levels.
+                Each window follows its own independent order numbers: Before Onboarding first,
+                then After Onboarding.
               </p>
             </div>
             <div className="relative">
@@ -903,10 +1490,9 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
-                <th className="py-3 px-4">Order</th>
-                <th className="py-3 px-4">Video Name</th>
+                <th className="py-3 px-4">Video Name &amp; Extras</th>
                 <th className="py-3 px-4">Onboarding Stage</th>
-                <th className="py-3 px-4">Audience</th>
+                <th className="py-3 px-4">Windows &amp; Per-Window Orders</th>
                 <th className="py-3 px-4 text-right">Questions</th>
                 <th className="py-3 px-4 text-right">Pass %</th>
                 <th className="py-3 px-4 text-right">Actions</th>
@@ -915,66 +1501,174 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
             <tbody className="divide-y divide-slate-100 text-sm">
               {filteredVideos.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-xs text-slate-500">
+                  <td colSpan={6} className="py-10 text-center text-xs text-slate-500">
                     No training videos match the current filter.
                   </td>
                 </tr>
               ) : (
-                filteredVideos.map((video) => (
-                  <tr key={video.id} className="hover:bg-slate-50 transition-colors">
-                    <td className="py-3 px-4 font-mono text-xs text-slate-600 tabular-nums">
-                      #{String(video.orderIndex).padStart(2, '0')}
-                    </td>
-                    <td className="py-3 px-4">
-                      <p className="font-medium text-slate-900">{video.title}</p>
-                      <p className="text-xs text-slate-500 font-mono truncate max-w-xs">
-                        Drive ID: {video.driveFileId}
-                      </p>
-                    </td>
-                    <td className="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
-                      {formatStageLabel(video.onboardingStage)}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-slate-700">
-                      <p>{formatSegmentLabel(video.segment, video.customEmails)}</p>
-                      {video.segment === 'custom_list' && video.customEmails.length > 0 && (
-                        <p className="text-slate-400 truncate max-w-[200px]">
-                          {video.customEmails.join(', ')}
+                filteredVideos.map((video) => {
+                  const extras: string[] = [];
+                  if (video.pdfResources.length > 0) {
+                    extras.push(
+                      `${video.pdfResources.length} PDF${video.pdfResources.length === 1 ? '' : 's'}`,
+                    );
+                  }
+                  if (video.completionPopupText.trim().length > 0) {
+                    extras.push('Completion Popup');
+                  }
+
+                  return (
+                    <tr key={video.id} className="hover:bg-slate-50 transition-colors">
+                      <td className="py-3 px-4">
+                        <p className="font-medium text-slate-900">{video.title}</p>
+                        <p className="text-xs text-slate-500 font-mono truncate max-w-sm">
+                          Drive ID: {video.driveFileId}
+                          {extras.length > 0 ? ` · ${extras.join(' · ')}` : ''}
                         </p>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
-                      {video.questions.length}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
-                      {video.passingScore}%
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleLoadEdit(video)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(video)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete</span>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
+                      </td>
+                      <td className="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
+                        {formatStageLabel(video.onboardingStage)}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-700">
+                        <p className="font-mono tabular-nums">
+                          {formatVideoAudiencesSummary(video)}
+                        </p>
+                        {video.customEmails.length > 0 && (
+                          <p className="text-slate-400 truncate max-w-xs mt-0.5">
+                            {video.customEmails.join(', ')}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {video.questions.length}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                        {video.passingScore}%
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleLoadEdit(video)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDelete(video)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       </section>
+
+      {/* Order Clash Detection Popup Modal */}
+      {clashModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => !saving && setClashModal(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-xl max-w-lg w-full overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4 bg-amber-50/70">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Video Order Clash Detected
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    A video already exists at the selected order number in{' '}
+                    <strong>{formatStageLabel(clashModal.payload.onboardingStage)}</strong>.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setClashModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-900 cursor-pointer"
+                aria-label="Close popup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                {clashModal.clashes.map((clash, idx) => (
+                  <div
+                    key={`${clash.track}-${clash.existingVideoId}-${idx}`}
+                    className="px-4 py-3 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-900">{clash.trackLabel}</p>
+                      <p className="text-slate-600 truncate mt-0.5">
+                        Existing video: <strong>{clash.existingVideoTitle}</strong>
+                      </p>
+                    </div>
+                    <span className="font-mono font-semibold text-amber-800 whitespace-nowrap tabular-nums">
+                      Order #{clash.orderNumber}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Choose how to resolve this conflict. Shifting existing videos down moves the
+                clashing video(s) and all subsequent videos in those window(s) down by{' '}
+                <strong className="font-mono">+1</strong> so your new module takes the exact slot
+                you chose.
+              </p>
+
+              <div className="flex flex-col gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void executeSave(clashModal.payload, clashModal.clashes)}
+                  className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  {saving
+                    ? 'Shifting & Saving...'
+                    : 'Shift Existing Videos Down (+1) & Save'}
+                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => setClashModal(null)}
+                    className="py-2 px-3 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                  >
+                    Change Order Numbers
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void executeSave(clashModal.payload)}
+                    className="py-2 px-3 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors cursor-pointer"
+                  >
+                    Keep Duplicate Order Anyway
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -172,7 +172,15 @@
         "segment": {
           "type": "string",
           "enum": ["sales", "operations", "both", "custom", "custom_list"],
-          "description": "Target team or custom audience segment access."
+          "description": "Primary/legacy team segment access indicator."
+        },
+        "audiences": {
+          "type": "array",
+          "description": "Optional multi-window audience list containing any combination of operations, sales, and custom (max 3)."
+        },
+        "trackOrders": {
+          "type": "object",
+          "description": "Optional per-window order numbers map with integer keys operations, sales, and/or custom (0-10000)."
         },
         "onboardingStage": {
           "type": "string",
@@ -181,11 +189,32 @@
         },
         "customEmails": {
           "type": "array",
-          "description": "Optional bounded allowlist of specific lowercase emails granted access when segment is custom_list (max 50)."
+          "description": "Optional bounded allowlist of specific lowercase emails granted direct access to this video (max 50)."
+        },
+        "pdfResources": {
+          "type": "array",
+          "description": "Optional list of downloadable PDF resources (max 10), each with title and HTTPS URL."
+        },
+        "completionPopupTitle": {
+          "type": "string",
+          "description": "Optional heading displayed in the post-watch or post-quiz popup.",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "completionPopupText": {
+          "type": "string",
+          "description": "Optional text message displayed in the popup after watching the video or passing the quiz.",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "completionPopupTrigger": {
+          "type": "string",
+          "enum": ["after_quiz_pass", "after_video_watch", "both"],
+          "description": "When to show the optional popup message and PDF downloads."
         },
         "orderIndex": {
           "type": "number",
-          "description": "Sequential module position used for gating next videos."
+          "description": "Default/fallback sequential module position used for sorting."
         },
         "passingScore": {
           "type": "number",

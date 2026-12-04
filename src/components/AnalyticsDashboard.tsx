@@ -14,7 +14,11 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { normalizeEmail, sortTrainingVideos } from '../services/firestoreService';
+import {
+  normalizeEmail,
+  sortTrainingVideos,
+  videoUsesCustomTrack,
+} from '../services/firestoreService';
 import type {
   EngagementEvent,
   LoginAccessRole,
@@ -26,7 +30,11 @@ import type {
   UserVideoProgress,
 } from '../types';
 import { exportAnalyticsWorkbook, exportIndividualUserReport } from '../utils/excelParser';
-import { formatSegmentLabel, formatStageLabel } from './VideoUploadManager';
+import {
+  formatSegmentLabel,
+  formatStageLabel,
+  formatVideoAudiencesSummary,
+} from './VideoUploadManager';
 
 interface AnalyticsDashboardProps {
   videos: TrainingVideo[];
@@ -254,9 +262,9 @@ function videoStatusTextClass(status: VideoLearnerStatus): string {
 
 function matchesAudienceVideo(video: TrainingVideo, audience: AudienceFilter): boolean {
   if (audience === 'all') return true;
-  if (audience === 'operations') return video.segment === 'operations' || video.segment === 'both';
-  if (audience === 'sales') return video.segment === 'sales' || video.segment === 'both';
-  return video.segment === 'custom' || video.segment === 'custom_list';
+  if (audience === 'operations') return video.audiences.includes('operations');
+  if (audience === 'sales') return video.audiences.includes('sales');
+  return videoUsesCustomTrack(video);
 }
 
 function userHasVideoAssignment(
@@ -268,11 +276,10 @@ function userHasVideoAssignment(
     customAccess: boolean;
   },
 ): boolean {
-  if (video.segment === 'operations') return member.operationsAccess;
-  if (video.segment === 'sales') return member.salesAccess;
-  if (video.segment === 'both') return member.operationsAccess || member.salesAccess;
-  if (video.segment === 'custom') return member.customAccess;
-  if (video.segment === 'custom_list') return video.customEmails.includes(member.email);
+  if (video.audiences.includes('operations') && member.operationsAccess) return true;
+  if (video.audiences.includes('sales') && member.salesAccess) return true;
+  if (video.audiences.includes('custom') && member.customAccess) return true;
+  if (video.customEmails.length > 0 && video.customEmails.includes(member.email)) return true;
   return false;
 }
 
@@ -385,7 +392,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
     });
 
     sortedAllVideos.forEach((video) => {
-      if (video.segment !== 'custom_list') return;
+      if (video.customEmails.length === 0) return;
       video.customEmails.forEach((rawEmail) => {
         const email = normalizeEmail(rawEmail);
         if (!email) return;
@@ -899,7 +906,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
     const videoRows = videoMetrics.map((m) => ({
       'Module Title': m.video.title,
       'Onboarding Stage': formatStageLabel(m.video.onboardingStage),
-      Audience: formatSegmentLabel(m.video.segment, m.video.customEmails),
+      Audience: formatVideoAudiencesSummary(m.video),
       'Assigned Learners': m.assignedCount,
       Passed: m.completions,
       'Pending (Defaulters)': m.pendingCount,
@@ -945,7 +952,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           Level: d.levelNumber,
           'Onboarding Stage': formatStageLabel(d.video.onboardingStage),
           'Video Title': d.video.title,
-          Audience: formatSegmentLabel(d.video.segment, d.video.customEmails),
+          Audience: formatVideoAudiencesSummary(d.video),
           Status: videoStatusLabel(d.status),
           Views: d.viewCount,
           'Watch Time': formatWatchTime(d.watchSeconds),
@@ -1018,7 +1025,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       Level: d.levelNumber,
       'Onboarding Stage': formatStageLabel(d.video.onboardingStage),
       'Video Title': d.video.title,
-      Audience: formatSegmentLabel(d.video.segment, d.video.customEmails),
+      Audience: formatVideoAudiencesSummary(d.video),
       Status: videoStatusLabel(d.status),
       Views: d.viewCount,
       'Watch Time': formatWatchTime(d.watchSeconds),
@@ -1603,8 +1610,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                             {formatStageLabel(m.video.onboardingStage)}
                           </span>
                         </td>
-                        <td className="py-3.5 px-4 text-xs text-slate-600 whitespace-nowrap">
-                          {formatSegmentLabel(m.video.segment, m.video.customEmails)}
+                        <td className="py-3.5 px-4 text-xs text-slate-600 font-mono tabular-nums">
+                          {formatVideoAudiencesSummary(m.video)}
                         </td>
                         <td className="py-3.5 px-4 text-right font-mono text-xs tabular-nums whitespace-nowrap">
                           <span className="font-semibold text-emerald-700">{m.completions}</span>
@@ -2120,8 +2127,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                                   <td className="py-2.5 px-4 font-medium text-slate-900">
                                     {item.video.title}
                                   </td>
-                                  <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">
-                                    {formatSegmentLabel(item.video.segment, item.video.customEmails)}
+                                  <td className="py-2.5 px-4 text-slate-500 font-mono tabular-nums">
+                                    {formatVideoAudiencesSummary(item.video)}
                                   </td>
                                   <td
                                     className={`py-2.5 px-4 whitespace-nowrap ${videoStatusTextClass(
@@ -2307,8 +2314,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {formatStageLabel(selectedVideo.onboardingStage)} ·{' '}
-                  {formatSegmentLabel(selectedVideo.segment, selectedVideo.customEmails)} · Passing
-                  score {selectedVideo.passingScore}%
+                  {formatVideoAudiencesSummary(selectedVideo)} · Passing score{' '}
+                  {selectedVideo.passingScore}%
                 </p>
               </div>
               <button

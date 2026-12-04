@@ -27,14 +27,17 @@ import {
   type AccessRequestStatus,
   type AdminUserRecord,
   type AuthAccessState,
+  type CompletionPopupTrigger,
   type EngagementEvent,
   type LoginAccessRole,
   type LoginLogRecord,
   type LoginStatus,
   type OnboardingStage,
+  type PdfResource,
   type QuizQuestion,
   type Segment,
   type TeamAccessRecord,
+  type TrackOrdersMap,
   type TrackSegment,
   type TrainingVideo,
   type UserVideoProgress,
@@ -60,6 +63,52 @@ export function isValidEmail(email: string): boolean {
 
 export const LEGAL_POLICY_VERSION = '2026-11-19-racforge';
 
+export function deriveAudiencesFromLegacy(segment: Segment): TrackSegment[] {
+  if (segment === 'both') return ['operations', 'sales'];
+  if (segment === 'operations') return ['operations'];
+  if (segment === 'sales') return ['sales'];
+  if (segment === 'custom') return ['custom'];
+  return [];
+}
+
+export function deriveLegacySegment(audiences: TrackSegment[], customEmails: string[]): Segment {
+  const hasOps = audiences.includes('operations');
+  const hasSales = audiences.includes('sales');
+  const hasCustom = audiences.includes('custom');
+  if (hasOps && hasSales) return 'both';
+  if (hasOps) return 'operations';
+  if (hasSales) return 'sales';
+  if (hasCustom) return 'custom';
+  if (customEmails.length > 0) return 'custom_list';
+  return 'operations';
+}
+
+export function videoUsesCustomTrack(video: TrainingVideo): boolean {
+  return video.audiences.includes('custom') || video.customEmails.length > 0;
+}
+
+export function videoBelongsToTrack(
+  video: TrainingVideo,
+  track: TrackSegment,
+  userEmail?: string,
+  isAdmin = false,
+): boolean {
+  if (track === 'operations') return video.audiences.includes('operations');
+  if (track === 'sales') return video.audiences.includes('sales');
+  if (video.audiences.includes('custom')) return true;
+  if (video.customEmails.length > 0) {
+    if (isAdmin) return true;
+    const norm = userEmail ? normalizeEmail(userEmail) : '';
+    return Boolean(norm && video.customEmails.includes(norm));
+  }
+  return false;
+}
+
+export function getVideoOrderForTrack(video: TrainingVideo, track: TrackSegment): number {
+  const specific = video.trackOrders?.[track];
+  return typeof specific === 'number' && Number.isFinite(specific) ? specific : video.orderIndex;
+}
+
 export function sortTrainingVideos(items: TrainingVideo[]): TrainingVideo[] {
   return [...items].sort((a, b) => {
     const aStageRank = a.onboardingStage === 'post_onboarding' ? 1 : 0;
@@ -72,22 +121,141 @@ export function sortTrainingVideos(items: TrainingVideo[]): TrainingVideo[] {
   });
 }
 
+export function sortTrainingVideosForTrack(
+  items: TrainingVideo[],
+  track: TrackSegment,
+): TrainingVideo[] {
+  return [...items].sort((a, b) => {
+    const aStageRank = a.onboardingStage === 'post_onboarding' ? 1 : 0;
+    const bStageRank = b.onboardingStage === 'post_onboarding' ? 1 : 0;
+    if (aStageRank !== bStageRank) return aStageRank - bStageRank;
+    const aOrd = getVideoOrderForTrack(a, track);
+    const bOrd = getVideoOrderForTrack(b, track);
+    if (aOrd !== bOrd) return aOrd - bOrd;
+    const aSec = a.createdAt?.seconds ?? 0;
+    const bSec = b.createdAt?.seconds ?? 0;
+    return aSec - bSec;
+  });
+}
+
+export interface OrderClash {
+  track: TrackSegment;
+  trackLabel: string;
+  orderNumber: number;
+  existingVideoId: string;
+  existingVideoTitle: string;
+}
+
+export function findOrderClashes(
+  existingVideos: TrainingVideo[],
+  candidate: {
+    onboardingStage: OnboardingStage;
+    audiences: TrackSegment[];
+    customEmails: string[];
+    trackOrders: TrackOrdersMap;
+  },
+  excludeVideoId?: string | null,
+): OrderClash[] {
+  const clashes: OrderClash[] = [];
+  const activeTracks: Array<{ track: TrackSegment; label: string }> = [];
+
+  if (candidate.audiences.includes('operations')) {
+    activeTracks.push({ track: 'operations', label: 'Operations Window' });
+  }
+  if (candidate.audiences.includes('sales')) {
+    activeTracks.push({ track: 'sales', label: 'Sales Window' });
+  }
+  if (candidate.audiences.includes('custom') || candidate.customEmails.length > 0) {
+    activeTracks.push({ track: 'custom', label: 'Custom Audience Window' });
+  }
+
+  for (const { track, label } of activeTracks) {
+    const targetOrder = candidate.trackOrders[track];
+    if (typeof targetOrder !== 'number' || !Number.isFinite(targetOrder)) continue;
+
+    for (const v of existingVideos) {
+      if (excludeVideoId && v.id === excludeVideoId) continue;
+      if (v.onboardingStage !== candidate.onboardingStage) continue;
+
+      const inSameTrack =
+        track === 'custom' ? videoUsesCustomTrack(v) : v.audiences.includes(track);
+      if (!inSameTrack) continue;
+
+      if (getVideoOrderForTrack(v, track) === targetOrder) {
+        clashes.push({
+          track,
+          trackLabel: label,
+          orderNumber: targetOrder,
+          existingVideoId: v.id,
+          existingVideoTitle: v.title,
+        });
+      }
+    }
+  }
+
+  return clashes;
+}
+
 function mapVideoDoc(d: QueryDocumentSnapshot): TrainingVideo {
   const data = d.data();
   const stage: OnboardingStage =
     data.onboardingStage === 'post_onboarding' ? 'post_onboarding' : 'pre_onboarding';
+  const segment = (data.segment as Segment) ?? 'operations';
+  const rawOrder = Number(data.orderIndex ?? 0);
+
+  const rawAudiences: TrackSegment[] = Array.isArray(data.audiences)
+    ? (data.audiences.filter(
+        (a: unknown): a is TrackSegment => a === 'operations' || a === 'sales' || a === 'custom',
+      ) as TrackSegment[])
+    : deriveAudiencesFromLegacy(segment);
+
+  const customEmails = Array.isArray(data.customEmails)
+    ? data.customEmails.map((e: unknown) => normalizeEmail(String(e))).filter(Boolean)
+    : [];
+
+  const rawTrackOrders =
+    data.trackOrders && typeof data.trackOrders === 'object'
+      ? (data.trackOrders as Record<string, unknown>)
+      : {};
+  const trackOrders: TrackOrdersMap = {};
+  for (const t of ['operations', 'sales', 'custom'] as const) {
+    if (typeof rawTrackOrders[t] === 'number' && Number.isFinite(rawTrackOrders[t])) {
+      trackOrders[t] = Number(rawTrackOrders[t]);
+    } else if (rawAudiences.includes(t) || (t === 'custom' && customEmails.length > 0)) {
+      trackOrders[t] = rawOrder;
+    }
+  }
+
+  const pdfResources: PdfResource[] = Array.isArray(data.pdfResources)
+    ? data.pdfResources
+        .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          title: String(item.title ?? '').trim(),
+          url: String(item.url ?? '').trim(),
+        }))
+        .filter((p) => p.title.length > 0 && p.url.startsWith('https://'))
+    : [];
+
+  const rawTrigger = String(data.completionPopupTrigger ?? 'after_quiz_pass');
+  const completionPopupTrigger: CompletionPopupTrigger =
+    rawTrigger === 'after_video_watch' || rawTrigger === 'both' ? rawTrigger : 'after_quiz_pass';
+
   return {
     id: d.id,
     title: String(data.title ?? ''),
     description: String(data.description ?? ''),
     driveUrl: String(data.driveUrl ?? ''),
     driveFileId: String(data.driveFileId ?? ''),
-    segment: (data.segment as Segment) ?? 'operations',
+    segment,
+    audiences: rawAudiences,
+    trackOrders,
     onboardingStage: stage,
-    customEmails: Array.isArray(data.customEmails)
-      ? data.customEmails.map((e: unknown) => normalizeEmail(String(e))).filter(Boolean)
-      : [],
-    orderIndex: Number(data.orderIndex ?? 0),
+    customEmails,
+    pdfResources,
+    completionPopupTitle: String(data.completionPopupTitle ?? ''),
+    completionPopupText: String(data.completionPopupText ?? ''),
+    completionPopupTrigger,
+    orderIndex: rawOrder,
     passingScore: Number(data.passingScore ?? 70),
     questions: Array.isArray(data.questions) ? (data.questions as QuizQuestion[]) : [],
     createdBy: String(data.createdBy ?? ''),
@@ -168,6 +336,7 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
       operationsAccess: false,
       salesAccess: false,
       customAccess: false,
+      hasDirectCustomVideos: false,
     };
   }
   const email = normalizeEmail(user.email);
@@ -200,20 +369,22 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
   }
 
   // Also check if the user has been directly assigned to any specific custom audience videos
-  if (!customAccess && !isAdmin) {
+  let hasDirectCustomVideos = false;
+  if (!isAdmin) {
     try {
       const directSnap = await getDocs(
         query(collection(db, 'videos'), where('customEmails', 'array-contains', email)),
       );
       if (!directSnap.empty) {
-        customAccess = true;
+        hasDirectCustomVideos = true;
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, 'videos');
+      // Never block login or Sales BDM access request creation if customEmails lookup fails
+      console.warn('Direct custom video lookup skipped:', error);
     }
   }
 
-  return { isAdmin, operationsAccess, salesAccess, customAccess };
+  return { isAdmin, operationsAccess, salesAccess, customAccess, hasDirectCustomVideos };
 }
 
 export function subscribeTrainingVideos(
@@ -236,31 +407,42 @@ export function subscribeTrainingVideos(
   }
 
   const allowedSegments: Segment[] = [];
-  if (access.operationsAccess) allowedSegments.push('operations');
-  if (access.salesAccess) allowedSegments.push('sales');
+  const allowedAudiences: TrackSegment[] = [];
+  if (access.operationsAccess) {
+    allowedSegments.push('operations');
+    allowedAudiences.push('operations');
+  }
+  if (access.salesAccess) {
+    allowedSegments.push('sales');
+    allowedAudiences.push('sales');
+  }
   if (access.operationsAccess || access.salesAccess) allowedSegments.push('both');
-  if (access.customAccess) allowedSegments.push('custom');
+  if (access.customAccess) {
+    allowedSegments.push('custom');
+    allowedAudiences.push('custom');
+  }
 
   const normEmail = normalizeEmail(userEmail);
-  let segmentVideos: TrainingVideo[] = [];
-  let directCustomVideos: TrainingVideo[] = [];
+  const buckets = new Map<string, TrainingVideo[]>();
 
   const emitMerged = () => {
     const map = new Map<string, TrainingVideo>();
-    segmentVideos.forEach((v) => map.set(v.id, v));
-    directCustomVideos.forEach((v) => map.set(v.id, v));
+    buckets.forEach((list) => {
+      list.forEach((v) => map.set(v.id, v));
+    });
     onData(sortTrainingVideos(Array.from(map.values())));
   };
 
   const unsubs: Unsubscribe[] = [];
 
+  // 1. Legacy segment query for backward compatibility
   if (allowedSegments.length > 0) {
     const segQuery = query(colRef, where('segment', 'in', allowedSegments));
     unsubs.push(
       onSnapshot(
         segQuery,
         (snapshot) => {
-          segmentVideos = snapshot.docs.map(mapVideoDoc);
+          buckets.set('legacy_segments', snapshot.docs.map(mapVideoDoc));
           emitMerged();
         },
         (error) => {
@@ -270,13 +452,31 @@ export function subscribeTrainingVideos(
     );
   }
 
+  // 2. Per-track multi-audience queries (single-field array-contains, 100% statically provable)
+  for (const track of allowedAudiences) {
+    const audQuery = query(colRef, where('audiences', 'array-contains', track));
+    unsubs.push(
+      onSnapshot(
+        audQuery,
+        (snapshot) => {
+          buckets.set(`audience_${track}`, snapshot.docs.map(mapVideoDoc));
+          emitMerged();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'videos');
+        },
+      ),
+    );
+  }
+
+  // 3. Direct email-targeted custom videos
   if (normEmail) {
     const directQuery = query(colRef, where('customEmails', 'array-contains', normEmail));
     unsubs.push(
       onSnapshot(
         directQuery,
         (snapshot) => {
-          directCustomVideos = snapshot.docs.map(mapVideoDoc);
+          buckets.set('direct_custom', snapshot.docs.map(mapVideoDoc));
           emitMerged();
         },
         (error) => {
@@ -575,10 +775,14 @@ export interface SaveVideoInput {
   description: string;
   driveUrl: string;
   driveFileId: string;
-  segment: Segment;
+  audiences: TrackSegment[];
+  trackOrders: TrackOrdersMap;
   onboardingStage: OnboardingStage;
   customEmails: string[];
-  orderIndex: number;
+  pdfResources: PdfResource[];
+  completionPopupTitle: string;
+  completionPopupText: string;
+  completionPopupTrigger: CompletionPopupTrigger;
   passingScore: number;
   questions: QuizQuestion[];
 }
@@ -596,8 +800,7 @@ function sanitizeQuestions(questions: QuizQuestion[]): QuizQuestion[] {
   }));
 }
 
-function sanitizeCustomEmails(emails: string[], segment: Segment): string[] {
-  if (segment !== 'custom_list') return [];
+function sanitizeCustomEmails(emails: string[]): string[] {
   const seen = new Set<string>();
   const valid: string[] = [];
   for (const raw of emails) {
@@ -611,13 +814,135 @@ function sanitizeCustomEmails(emails: string[], segment: Segment): string[] {
   return valid;
 }
 
+function sanitizeAudiences(audiences: TrackSegment[]): TrackSegment[] {
+  const allowed: TrackSegment[] = [];
+  for (const t of ['operations', 'sales', 'custom'] as const) {
+    if (audiences.includes(t)) allowed.push(t);
+  }
+  return allowed;
+}
+
+function sanitizeTrackOrders(
+  trackOrders: TrackOrdersMap,
+  audiences: TrackSegment[],
+  customEmails: string[],
+): { cleanTrackOrders: TrackOrdersMap; fallbackOrderIndex: number } {
+  const cleanTrackOrders: TrackOrdersMap = {};
+  const values: number[] = [];
+
+  const clampOrder = (val: unknown) =>
+    Math.max(0, Math.min(10000, Math.trunc(Number(val) || 1)));
+
+  if (audiences.includes('operations')) {
+    const ord = clampOrder(trackOrders.operations);
+    cleanTrackOrders.operations = ord;
+    values.push(ord);
+  }
+  if (audiences.includes('sales')) {
+    const ord = clampOrder(trackOrders.sales);
+    cleanTrackOrders.sales = ord;
+    values.push(ord);
+  }
+  if (audiences.includes('custom') || customEmails.length > 0) {
+    const ord = clampOrder(trackOrders.custom);
+    cleanTrackOrders.custom = ord;
+    values.push(ord);
+  }
+
+  return {
+    cleanTrackOrders,
+    fallbackOrderIndex: values.length > 0 ? Math.min(...values) : 1,
+  };
+}
+
+function sanitizePdfResources(resources: PdfResource[]): PdfResource[] {
+  const clean: PdfResource[] = [];
+  for (const item of resources) {
+    const title = item.title.trim().slice(0, BLUEPRINT_LIMITS.PDF_TITLE_MAX);
+    const url = item.url.trim().slice(0, BLUEPRINT_LIMITS.PDF_URL_MAX);
+    if (title.length >= 1 && url.length >= 10 && url.startsWith('https://')) {
+      clean.push({ title, url });
+      if (clean.length >= BLUEPRINT_LIMITS.MAX_PDF_RESOURCES) break;
+    }
+  }
+  return clean;
+}
+
+export async function shiftConflictingVideosDown(
+  existingVideos: TrainingVideo[],
+  onboardingStage: OnboardingStage,
+  clashes: OrderClash[],
+  excludeVideoId?: string | null,
+): Promise<void> {
+  // Unique tracks that had clashes + lowest clashing order per track
+  const trackMinClash = new Map<TrackSegment, number>();
+  clashes.forEach((c) => {
+    const prev = trackMinClash.get(c.track);
+    if (prev === undefined || c.orderNumber < prev) {
+      trackMinClash.set(c.track, c.orderNumber);
+    }
+  });
+
+  // Accumulate per-video updates so a video belonging to two clashing tracks is updated once
+  const updates = new Map<string, { trackOrders: TrackOrdersMap; orderIndex: number }>();
+
+  existingVideos.forEach((v) => {
+    if (excludeVideoId && v.id === excludeVideoId) return;
+    if (v.onboardingStage !== onboardingStage) return;
+
+    let changed = false;
+    const nextOrders: TrackOrdersMap = { ...v.trackOrders };
+
+    trackMinClash.forEach((minOrder, track) => {
+      const inTrack = track === 'custom' ? videoUsesCustomTrack(v) : v.audiences.includes(track);
+      if (!inTrack) return;
+      const curOrder = getVideoOrderForTrack(v, track);
+      if (curOrder >= minOrder) {
+        nextOrders[track] = Math.min(10000, curOrder + 1);
+        changed = true;
+      }
+    });
+
+    if (changed) {
+      const nums = Object.values(nextOrders).filter(
+        (n): n is number => typeof n === 'number' && Number.isFinite(n),
+      );
+      updates.set(v.id, {
+        trackOrders: nextOrders,
+        orderIndex: nums.length > 0 ? Math.min(...nums) : v.orderIndex + 1,
+      });
+    }
+  });
+
+  for (const [videoId, patch] of updates.entries()) {
+    const path = `videos/${videoId}`;
+    try {
+      await updateDoc(doc(db, 'videos', videoId), {
+        trackOrders: patch.trackOrders,
+        orderIndex: patch.orderIndex,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+}
+
 export async function createTrainingVideo(
   input: SaveVideoInput,
   adminUid: string,
 ): Promise<string> {
   const videoId = makeSafeId('vid');
   const path = `videos/${videoId}`;
-  const cleanCustomEmails = sanitizeCustomEmails(input.customEmails, input.segment);
+  const cleanAudiences = sanitizeAudiences(input.audiences);
+  const cleanCustomEmails = sanitizeCustomEmails(input.customEmails);
+  const segment = deriveLegacySegment(cleanAudiences, cleanCustomEmails);
+  const { cleanTrackOrders, fallbackOrderIndex } = sanitizeTrackOrders(
+    input.trackOrders,
+    cleanAudiences,
+    cleanCustomEmails,
+  );
+  const cleanPdfs = sanitizePdfResources(input.pdfResources);
 
   try {
     await setDoc(doc(db, 'videos', videoId), {
@@ -625,10 +950,20 @@ export async function createTrainingVideo(
       description: input.description.trim().slice(0, BLUEPRINT_LIMITS.DESCRIPTION_MAX),
       driveUrl: input.driveUrl.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_URL_MAX),
       driveFileId: input.driveFileId.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_FILE_ID_MAX),
-      segment: input.segment,
+      segment,
+      audiences: cleanAudiences,
+      trackOrders: cleanTrackOrders,
       onboardingStage: input.onboardingStage,
       customEmails: cleanCustomEmails,
-      orderIndex: Math.max(0, Math.min(10000, Math.trunc(input.orderIndex))),
+      pdfResources: cleanPdfs,
+      completionPopupTitle: input.completionPopupTitle
+        .trim()
+        .slice(0, BLUEPRINT_LIMITS.POPUP_TITLE_MAX),
+      completionPopupText: input.completionPopupText
+        .trim()
+        .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX),
+      completionPopupTrigger: input.completionPopupTrigger,
+      orderIndex: fallbackOrderIndex,
       passingScore: Math.max(1, Math.min(100, Math.trunc(input.passingScore))),
       questions: sanitizeQuestions(input.questions),
       createdBy: adminUid,
@@ -646,7 +981,15 @@ export async function updateTrainingVideo(
   input: SaveVideoInput,
 ): Promise<void> {
   const path = `videos/${videoId}`;
-  const cleanCustomEmails = sanitizeCustomEmails(input.customEmails, input.segment);
+  const cleanAudiences = sanitizeAudiences(input.audiences);
+  const cleanCustomEmails = sanitizeCustomEmails(input.customEmails);
+  const segment = deriveLegacySegment(cleanAudiences, cleanCustomEmails);
+  const { cleanTrackOrders, fallbackOrderIndex } = sanitizeTrackOrders(
+    input.trackOrders,
+    cleanAudiences,
+    cleanCustomEmails,
+  );
+  const cleanPdfs = sanitizePdfResources(input.pdfResources);
 
   try {
     await updateDoc(doc(db, 'videos', videoId), {
@@ -654,10 +997,20 @@ export async function updateTrainingVideo(
       description: input.description.trim().slice(0, BLUEPRINT_LIMITS.DESCRIPTION_MAX),
       driveUrl: input.driveUrl.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_URL_MAX),
       driveFileId: input.driveFileId.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_FILE_ID_MAX),
-      segment: input.segment,
+      segment,
+      audiences: cleanAudiences,
+      trackOrders: cleanTrackOrders,
       onboardingStage: input.onboardingStage,
       customEmails: cleanCustomEmails,
-      orderIndex: Math.max(0, Math.min(10000, Math.trunc(input.orderIndex))),
+      pdfResources: cleanPdfs,
+      completionPopupTitle: input.completionPopupTitle
+        .trim()
+        .slice(0, BLUEPRINT_LIMITS.POPUP_TITLE_MAX),
+      completionPopupText: input.completionPopupText
+        .trim()
+        .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX),
+      completionPopupTrigger: input.completionPopupTrigger,
+      orderIndex: fallbackOrderIndex,
       passingScore: Math.max(1, Math.min(100, Math.trunc(input.passingScore))),
       questions: sanitizeQuestions(input.questions),
       updatedAt: serverTimestamp(),
@@ -1191,8 +1544,9 @@ export async function recordLoginLog(
   const email = normalizeEmail(user.email);
   if (!isValidEmail(email)) return;
 
+  const hasCustom = access.customAccess || access.hasDirectCustomVideos;
   const hasAccess =
-    access.isAdmin || access.operationsAccess || access.salesAccess || access.customAccess;
+    access.isAdmin || access.operationsAccess || access.salesAccess || hasCustom;
 
   let accessRole: LoginAccessRole = 'pending_approval';
   if (access.isAdmin) {
@@ -1201,11 +1555,11 @@ export async function recordLoginLog(
     const teamCount =
       (access.operationsAccess ? 1 : 0) +
       (access.salesAccess ? 1 : 0) +
-      (access.customAccess ? 1 : 0);
+      (hasCustom ? 1 : 0);
     if (teamCount > 1) accessRole = 'multi_team';
     else if (access.operationsAccess) accessRole = 'operations';
     else if (access.salesAccess) accessRole = 'sales';
-    else if (access.customAccess) accessRole = 'custom';
+    else if (hasCustom) accessRole = 'custom';
   }
 
   const status: LoginStatus = hasAccess

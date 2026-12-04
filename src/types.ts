@@ -3,6 +3,7 @@ import type { Timestamp } from 'firebase/firestore';
 export type Segment = 'sales' | 'operations' | 'both' | 'custom' | 'custom_list';
 export type TrackSegment = 'sales' | 'operations' | 'custom';
 export type OnboardingStage = 'pre_onboarding' | 'post_onboarding';
+export type CompletionPopupTrigger = 'after_quiz_pass' | 'after_video_watch' | 'both';
 
 export const BLUEPRINT_LIMITS = {
   TITLE_MAX: 200,
@@ -13,6 +14,11 @@ export const BLUEPRINT_LIMITS = {
   DISPLAY_NAME_MAX: 120,
   MAX_QUESTIONS: 50,
   MAX_CUSTOM_EMAILS: 50,
+  MAX_PDF_RESOURCES: 10,
+  PDF_TITLE_MAX: 150,
+  PDF_URL_MAX: 500,
+  POPUP_TITLE_MAX: 160,
+  POPUP_TEXT_MAX: 2000,
   QUESTION_MAX: 500,
   OPTION_MAX: 300,
   EMAIL_PATTERN: /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/,
@@ -25,6 +31,13 @@ export interface QuizQuestion {
   correctIndex: number; // 0..3
 }
 
+export interface PdfResource {
+  title: string;
+  url: string;
+}
+
+export type TrackOrdersMap = Partial<Record<TrackSegment, number>>;
+
 export interface TrainingVideo {
   id: string;
   title: string;
@@ -32,8 +45,14 @@ export interface TrainingVideo {
   driveUrl: string;
   driveFileId: string;
   segment: Segment;
+  audiences: TrackSegment[];
+  trackOrders: TrackOrdersMap;
   onboardingStage: OnboardingStage;
   customEmails: string[];
+  pdfResources: PdfResource[];
+  completionPopupTitle: string;
+  completionPopupText: string;
+  completionPopupTrigger: CompletionPopupTrigger;
   orderIndex: number;
   passingScore: number;
   questions: QuizQuestion[];
@@ -113,6 +132,7 @@ export interface AuthAccessState {
   operationsAccess: boolean;
   salesAccess: boolean;
   customAccess: boolean;
+  hasDirectCustomVideos: boolean;
 }
 
 export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';

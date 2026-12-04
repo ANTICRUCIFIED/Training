@@ -53,3 +53,28 @@ export function getDrivePreviewUrl(fileId: string): string {
 export function getDriveExternalUrl(fileId: string): string {
   return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`;
 }
+
+export function getDriveDownloadUrl(fileId: string): string {
+  return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`;
+}
+
+export function resolvePdfActionUrls(rawUrl: string): {
+  viewUrl: string;
+  downloadUrl: string;
+  isDriveLink: boolean;
+} {
+  const trimmed = rawUrl.trim();
+  const driveId = trimmed.includes('drive.google.com') ? extractDriveFileId(trimmed) : null;
+  if (driveId) {
+    return {
+      viewUrl: getDriveExternalUrl(driveId),
+      downloadUrl: getDriveDownloadUrl(driveId),
+      isDriveLink: true,
+    };
+  }
+  return {
+    viewUrl: trimmed,
+    downloadUrl: trimmed,
+    isDriveLink: false,
+  };
+}

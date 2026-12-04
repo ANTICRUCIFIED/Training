@@ -106,6 +106,7 @@ function TrainingWorkspace() {
 
   const [access, setAccess] = useState<AuthAccessState | null>(null);
   const [accessLoading, setAccessLoading] = useState(false);
+  const [accessError, setAccessError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<AppTab>('operations');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [currentPath, setCurrentPath] = useState<string>(() =>
@@ -163,6 +164,7 @@ function TrainingWorkspace() {
   const loadAccess = useCallback(
     async (currentUser: User, recordAcceptanceNow: boolean) => {
       setAccessLoading(true);
+      setAccessError(null);
       try {
         const { hasAcceptedLegal } = await syncSignedInUserProfile(
           currentUser,
@@ -186,14 +188,20 @@ function TrainingWorkspace() {
           resolved.isAdmin ||
           resolved.operationsAccess ||
           resolved.salesAccess ||
-          resolved.customAccess;
+          resolved.customAccess ||
+          resolved.hasDirectCustomVideos;
 
         let reqRecord: AccessRequestRecord | null = null;
         if (!userHasAccess) {
-          reqRecord = await ensureSalesAccessRequest(currentUser);
-          setMyAccessRequest(reqRecord);
-          setApplicantName(reqRecord?.displayName || currentUser.displayName || '');
-          setApplicantNote(reqRecord?.note || '');
+          try {
+            reqRecord = await ensureSalesAccessRequest(currentUser);
+            setMyAccessRequest(reqRecord);
+            setApplicantName(reqRecord?.displayName || currentUser.displayName || '');
+            setApplicantNote(reqRecord?.note || '');
+          } catch (reqErr) {
+            console.error('Failed to initiate Sales access request:', reqErr);
+            setApplicantName(currentUser.displayName || '');
+          }
         }
 
         // Log sign-in once per browser session state (pending vs granted) for this user
@@ -212,8 +220,17 @@ function TrainingWorkspace() {
           } catch {
             // ignore
           }
-          void recordLoginLog(currentUser, resolved, reqRecord?.status ?? null);
+          recordLoginLog(currentUser, resolved, reqRecord?.status ?? null).catch((logErr) => {
+            console.warn('Login log write skipped:', logErr);
+          });
         }
+      } catch (err) {
+        console.error('Failed to verify team permissions:', err);
+        setAccessError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to verify your permissions right now. Please try again.',
+        );
       } finally {
         setAccessLoading(false);
       }
@@ -249,7 +266,11 @@ function TrainingWorkspace() {
   useEffect(() => {
     if (!user || !user.email || !access || !hasAcceptedLegalInDb) return;
     const hasAccess =
-      access.isAdmin || access.operationsAccess || access.salesAccess || access.customAccess;
+      access.isAdmin ||
+      access.operationsAccess ||
+      access.salesAccess ||
+      access.customAccess ||
+      access.hasDirectCustomVideos;
     if (hasAccess) return;
 
     const unsubReq = subscribeMyAccessRequest(user.email, (req) => {
@@ -282,7 +303,8 @@ function TrainingWorkspace() {
       !access.isAdmin &&
       !access.operationsAccess &&
       !access.salesAccess &&
-      !access.customAccess
+      !access.customAccess &&
+      !access.hasDirectCustomVideos
     ) {
       return;
     }
@@ -344,7 +366,7 @@ function TrainingWorkspace() {
         icon: Briefcase,
       });
     }
-    if (access.isAdmin || access.customAccess) {
+    if (access.isAdmin || access.customAccess || access.hasDirectCustomVideos) {
       items.push({
         id: 'custom',
         label: 'Custom Audience',
@@ -499,6 +521,50 @@ function TrainingWorkspace() {
         onMarkRead={handleMarkRead}
         onToggleAgreed={setAgreedOnHome}
       />
+    );
+  }
+
+  if (accessError && !access) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col">
+        <header className="bg-white border-b border-slate-200 px-6 h-16 flex items-center justify-between">
+          <BrandMark />
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign out</span>
+          </button>
+        </header>
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
+            <ShieldAlert className="w-8 h-8 text-rose-600 mx-auto" />
+            <h1 className="text-lg font-bold text-slate-900">Could Not Verify Access</h1>
+            <p className="text-xs text-slate-600 leading-relaxed">{accessError}</p>
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void loadAccess(user, readAcceptedVersion() || (readTerms && readPrivacy && agreedOnHome))
+                }
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 cursor-pointer"
+              >
+                Sign out
+              </button>
+            </div>
+          </div>
+        </main>
+      </div>
     );
   }
 
@@ -658,7 +724,11 @@ function TrainingWorkspace() {
   }
 
   const hasAnyAccess =
-    access.isAdmin || access.operationsAccess || access.salesAccess || access.customAccess;
+    access.isAdmin ||
+    access.operationsAccess ||
+    access.salesAccess ||
+    access.customAccess ||
+    access.hasDirectCustomVideos;
 
   if (!hasAnyAccess) {
     const isRejected = myAccessRequest?.status === 'rejected';
@@ -792,7 +862,7 @@ function TrainingWorkspace() {
   } else {
     if (access.operationsAccess) roleParts.push('Operations');
     if (access.salesAccess) roleParts.push('Sales');
-    if (access.customAccess) roleParts.push('Custom Audience');
+    if (access.customAccess || access.hasDirectCustomVideos) roleParts.push('Custom Audience');
   }
   const roleSummary = roleParts.join(' · ') || 'Member';
 
