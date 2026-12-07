@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   BarChart3,
   Briefcase,
   CheckCircle2,
   Clock,
+  DatabaseBackup,
+  FileSignature,
   FileText,
   Film,
   LogOut,
@@ -18,14 +20,18 @@ import {
   X,
 } from 'lucide-react';
 import { AnalyticsDashboard } from './components/AnalyticsDashboard';
+import { BackupRecoveryManager } from './components/BackupRecoveryManager';
 import { BrandMark } from './components/BrandMark';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { FirstLoginProfileGate } from './components/FirstLoginProfileGate';
 import {
   LegalPage,
   PrivacyPolicyContent,
   TermsOfServiceContent,
 } from './components/LegalPages';
 import { LoginView } from './components/LoginView';
+import { SalesContractForm } from './components/SalesContractForm';
+import { SalesContractManager } from './components/SalesContractManager';
 import { TeamAccessWindows } from './components/TeamAccessWindows';
 import { TrainingTrackView } from './components/TrainingTrackView';
 import { VideoUploadManager } from './components/VideoUploadManager';
@@ -39,9 +45,13 @@ import {
   subscribeAccessRequests,
   subscribeAdminsList,
   subscribeAllProgress,
+  subscribeAllSalesContracts,
+  subscribeAllUserProfiles,
+  subscribeBackupSnapshots,
   subscribeEngagementEvents,
   subscribeLoginLogs,
   subscribeMyAccessRequest,
+  subscribeMySalesContract,
   subscribeMyTeamAccess,
   subscribeTeamAccessList,
   subscribeTrainingVideos,
@@ -53,20 +63,33 @@ import type {
   AccessRequestRecord,
   AdminUserRecord,
   AuthAccessState,
+  BackupSnapshotRecord,
   EngagementEvent,
   LoginLogRecord,
+  SalesContractRecord,
   TeamAccessRecord,
   TrainingVideo,
+  UserProfileRecord,
   UserVideoProgress,
 } from './types';
+import {
+  buildFullPortalBackupJson,
+  cacheAutoBackupMetadata,
+  pickLocalAutoBackupFile,
+  writeBackupToLocalFile,
+  type LocalFileHandle,
+} from './utils/portalBackupExport';
 
 type AppTab =
   | 'operations'
   | 'sales'
   | 'custom'
+  | 'sales-contract'
   | 'admin-videos'
   | 'admin-access'
-  | 'admin-analytics';
+  | 'admin-contracts'
+  | 'admin-analytics'
+  | 'admin-backups';
 
 const LS_READ_TERMS = 'racforge_read_terms_v1';
 const LS_READ_PRIVACY = 'racforge_read_privacy_v1';
@@ -153,6 +176,20 @@ function TrainingWorkspace() {
   const [allProgress, setAllProgress] = useState<UserVideoProgress[]>([]);
   const [engagementEvents, setEngagementEvents] = useState<EngagementEvent[]>([]);
   const [loginLogs, setLoginLogs] = useState<LoginLogRecord[]>([]);
+  const [mySalesContract, setMySalesContract] = useState<SalesContractRecord | null>(null);
+  const [allSalesContracts, setAllSalesContracts] = useState<SalesContractRecord[]>([]);
+  const [myUserProfile, setMyUserProfile] = useState<UserProfileRecord | null>(null);
+  const [hasCompletedOnboardingProfile, setHasCompletedOnboardingProfile] =
+    useState<boolean>(false);
+  const [allUserProfiles, setAllUserProfiles] = useState<UserProfileRecord[]>([]);
+  const [backupSnapshots, setBackupSnapshots] = useState<BackupSnapshotRecord[]>([]);
+
+  // Optional live local disk mirror (auto-updates automatically whenever any Firestore data changes)
+  const localBackupHandleRef = useRef<LocalFileHandle | null>(null);
+  const [localBackupFileName, setLocalBackupFileName] = useState<string | null>(null);
+  const [lastLocalSyncAt, setLastLocalSyncAt] = useState<Date | null>(null);
+  const [localSyncCount, setLocalSyncCount] = useState<number>(0);
+  const [localSyncError, setLocalSyncError] = useState<string | null>(null);
 
   // Unlisted Sales BDM applicant request state
   const [myAccessRequest, setMyAccessRequest] = useState<AccessRequestRecord | null>(null);
@@ -166,11 +203,14 @@ function TrainingWorkspace() {
       setAccessLoading(true);
       setAccessError(null);
       try {
-        const { hasAcceptedLegal } = await syncSignedInUserProfile(
-          currentUser,
-          recordAcceptanceNow,
-        );
+        const {
+          hasAcceptedLegal,
+          hasCompletedOnboardingProfile: completedProfile,
+          profile,
+        } = await syncSignedInUserProfile(currentUser, recordAcceptanceNow);
         setHasAcceptedLegalInDb(hasAcceptedLegal);
+        setHasCompletedOnboardingProfile(completedProfile);
+        setMyUserProfile(profile);
         if (hasAcceptedLegal) {
           try {
             window.localStorage.setItem(LS_ACCEPTED_LEGAL, LEGAL_POLICY_VERSION);
@@ -189,7 +229,8 @@ function TrainingWorkspace() {
           resolved.operationsAccess ||
           resolved.salesAccess ||
           resolved.customAccess ||
-          resolved.hasDirectCustomVideos;
+          resolved.hasDirectCustomVideos ||
+          resolved.hasSalesContractInvite;
 
         let reqRecord: AccessRequestRecord | null = null;
         if (!userHasAccess) {
@@ -257,12 +298,23 @@ function TrainingWorkspace() {
         setAllProgress([]);
         setEngagementEvents([]);
         setLoginLogs([]);
+        setMySalesContract(null);
+        setAllSalesContracts([]);
+        setMyUserProfile(null);
+        setHasCompletedOnboardingProfile(false);
+        setAllUserProfiles([]);
+        setBackupSnapshots([]);
+        localBackupHandleRef.current = null;
+        setLocalBackupFileName(null);
+        setLastLocalSyncAt(null);
+        setLocalSyncCount(0);
+        setLocalSyncError(null);
       }
     });
     return () => unsub();
   }, [loadAccess, readTerms, readPrivacy, agreedOnHome]);
 
-  // Real-time listeners for waiting Sales BDM applicants so admin approval unlocks them instantly
+  // Real-time listeners for waiting Sales BDM applicants so admin approval or contract invite unlocks them instantly
   useEffect(() => {
     if (!user || !user.email || !access || !hasAcceptedLegalInDb) return;
     const hasAccess =
@@ -270,7 +322,8 @@ function TrainingWorkspace() {
       access.operationsAccess ||
       access.salesAccess ||
       access.customAccess ||
-      access.hasDirectCustomVideos;
+      access.hasDirectCustomVideos ||
+      access.hasSalesContractInvite;
     if (hasAccess) return;
 
     const unsubReq = subscribeMyAccessRequest(user.email, (req) => {
@@ -290,9 +343,16 @@ function TrainingWorkspace() {
       }
     });
 
+    const unsubContractInvite = subscribeMySalesContract(user.email, (contractRec) => {
+      if (contractRec) {
+        void loadAccess(user, true);
+      }
+    });
+
     return () => {
       unsubReq();
       unsubMyAccess();
+      unsubContractInvite();
     };
   }, [user, access, hasAcceptedLegalInDb, loadAccess]);
 
@@ -304,7 +364,8 @@ function TrainingWorkspace() {
       !access.operationsAccess &&
       !access.salesAccess &&
       !access.customAccess &&
-      !access.hasDirectCustomVideos
+      !access.hasDirectCustomVideos &&
+      !access.hasSalesContractInvite
     ) {
       return;
     }
@@ -312,12 +373,20 @@ function TrainingWorkspace() {
     const unsubVideos = subscribeTrainingVideos(access, user.email ?? '', setVideos);
     const unsubProgress = subscribeUserProgress(user.uid, setUserProgress);
 
+    let unsubMyContract = () => {};
     let unsubTeam = () => {};
     let unsubAdmins = () => {};
     let unsubRequests = () => {};
     let unsubAllProgress = () => {};
     let unsubEvents = () => {};
     let unsubLogins = () => {};
+    let unsubAllContracts = () => {};
+    let unsubUserProfiles = () => {};
+    let unsubBackups = () => {};
+
+    if (access.salesAccess || access.hasSalesContractInvite) {
+      unsubMyContract = subscribeMySalesContract(user.email ?? '', setMySalesContract);
+    }
 
     if (access.isAdmin) {
       unsubTeam = subscribeTeamAccessList(setTeamAccessList);
@@ -326,19 +395,119 @@ function TrainingWorkspace() {
       unsubAllProgress = subscribeAllProgress(setAllProgress);
       unsubEvents = subscribeEngagementEvents(setEngagementEvents);
       unsubLogins = subscribeLoginLogs(setLoginLogs);
+      unsubAllContracts = subscribeAllSalesContracts(setAllSalesContracts);
+      unsubUserProfiles = subscribeAllUserProfiles(setAllUserProfiles);
+      unsubBackups = subscribeBackupSnapshots(setBackupSnapshots);
     }
 
     return () => {
       unsubVideos();
       unsubProgress();
+      unsubMyContract();
       unsubTeam();
       unsubAdmins();
       unsubRequests();
       unsubAllProgress();
       unsubEvents();
       unsubLogins();
+      unsubAllContracts();
+      unsubUserProfiles();
+      unsubBackups();
     };
   }, [user, access, hasAcceptedLegalInDb]);
+
+  // Continuous zero-click local backup sync whenever ANY Learner or Admin collection changes
+  useEffect(() => {
+    if (!access?.isAdmin || !hasAcceptedLegalInDb) return;
+    const backupPayload = {
+      videos,
+      users: allUserProfiles,
+      teamAccess: teamAccessList,
+      admins: adminsList,
+      progress: allProgress,
+      salesContracts: allSalesContracts,
+      accessRequests,
+      loginLogs,
+      engagementEvents,
+      backupSnapshots,
+    };
+
+    const timer = window.setTimeout(() => {
+      cacheAutoBackupMetadata(backupPayload);
+      const handle = localBackupHandleRef.current;
+      if (!handle) return;
+      const jsonContent = buildFullPortalBackupJson(backupPayload);
+      writeBackupToLocalFile(handle, jsonContent)
+        .then(() => {
+          setLastLocalSyncAt(new Date());
+          setLocalSyncCount((c) => c + 1);
+          setLocalSyncError(null);
+        })
+        .catch((err) => {
+          setLocalSyncError(
+            err instanceof Error
+              ? `Local file sync paused: ${err.message}`
+              : 'Local file sync paused. Re-link your backup file to resume.',
+          );
+        });
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    access?.isAdmin,
+    hasAcceptedLegalInDb,
+    videos,
+    allUserProfiles,
+    teamAccessList,
+    adminsList,
+    allProgress,
+    allSalesContracts,
+    accessRequests,
+    loginLogs,
+    engagementEvents,
+    backupSnapshots,
+  ]);
+
+  const handleLinkLocalBackupFile = useCallback(async () => {
+    const handle = await pickLocalAutoBackupFile();
+    const jsonContent = buildFullPortalBackupJson({
+      videos,
+      users: allUserProfiles,
+      teamAccess: teamAccessList,
+      admins: adminsList,
+      progress: allProgress,
+      salesContracts: allSalesContracts,
+      accessRequests,
+      loginLogs,
+      engagementEvents,
+      backupSnapshots,
+    });
+    await writeBackupToLocalFile(handle, jsonContent);
+    localBackupHandleRef.current = handle;
+    setLocalBackupFileName(handle.name);
+    setLastLocalSyncAt(new Date());
+    setLocalSyncCount(1);
+    setLocalSyncError(null);
+  }, [
+    videos,
+    allUserProfiles,
+    teamAccessList,
+    adminsList,
+    allProgress,
+    allSalesContracts,
+    accessRequests,
+    loginLogs,
+    engagementEvents,
+    backupSnapshots,
+  ]);
+
+  const handleDisconnectLocalBackupFile = useCallback(() => {
+    localBackupHandleRef.current = null;
+    setLocalBackupFileName(null);
+    setLastLocalSyncAt(null);
+    setLocalSyncCount(0);
+    setLocalSyncError(null);
+  }, []);
 
   // Available navigation tabs based on RBAC
   const navItems = useMemo(() => {
@@ -374,6 +543,14 @@ function TrainingWorkspace() {
         icon: UserPlus,
       });
     }
+    if ((!access.isAdmin && access.salesAccess) || access.hasSalesContractInvite) {
+      items.push({
+        id: 'sales-contract',
+        label: 'Sales Contract',
+        section: 'Training Windows',
+        icon: FileSignature,
+      });
+    }
 
     if (access.isAdmin) {
       items.push(
@@ -390,10 +567,22 @@ function TrainingWorkspace() {
           icon: Users,
         },
         {
+          id: 'admin-contracts',
+          label: 'Sales Contracts',
+          section: 'Admin Portal',
+          icon: FileSignature,
+        },
+        {
           id: 'admin-analytics',
           label: 'Engagement Analytics',
           section: 'Admin Portal',
           icon: BarChart3,
+        },
+        {
+          id: 'admin-backups',
+          label: 'Auto Backups',
+          section: 'Admin Portal',
+          icon: DatabaseBackup,
         },
       );
     }
@@ -728,7 +917,8 @@ function TrainingWorkspace() {
     access.operationsAccess ||
     access.salesAccess ||
     access.customAccess ||
-    access.hasDirectCustomVideos;
+    access.hasDirectCustomVideos ||
+    access.hasSalesContractInvite;
 
   if (!hasAnyAccess) {
     const isRejected = myAccessRequest?.status === 'rejected';
@@ -862,9 +1052,27 @@ function TrainingWorkspace() {
   } else {
     if (access.operationsAccess) roleParts.push('Operations');
     if (access.salesAccess) roleParts.push('Sales');
+    if (access.hasSalesContractInvite && !access.salesAccess) roleParts.push('Sales Contractor');
     if (access.customAccess || access.hasDirectCustomVideos) roleParts.push('Custom Audience');
   }
   const roleSummary = roleParts.join(' · ') || 'Member';
+
+  // First-login mandatory Legal Name, Phone, Country & Email onboarding gate
+  // Runs once after admin approves access or immediately for pre-approved logins
+  if (!access.isAdmin && !hasCompletedOnboardingProfile) {
+    return (
+      <FirstLoginProfileGate
+        user={user}
+        existingProfile={myUserProfile}
+        roleSummary={roleSummary}
+        onCompleted={(savedProfile) => {
+          setMyUserProfile(savedProfile);
+          setHasCompletedOnboardingProfile(true);
+        }}
+        onSignOut={() => void handleSignOut()}
+      />
+    );
+  }
 
   const trainingNav = navItems.filter((i) => i.section === 'Training Windows');
   const adminNav = navItems.filter((i) => i.section === 'Admin Portal');
@@ -885,19 +1093,34 @@ function TrainingWorkspace() {
                 {trainingNav.map((item) => {
                   const Icon = item.icon;
                   const active = activeTab === item.id;
+                  const needsContractAction =
+                    item.id === 'sales-contract' &&
+                    (mySalesContract?.status === 'invited' ||
+                      mySalesContract?.status === 'changes_requested');
                   return (
                     <button
                       key={item.id}
                       type="button"
                       onClick={() => setActiveTab(item.id)}
-                      className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                         active
                           ? 'bg-slate-900 text-white'
                           : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                       }`}
                     >
-                      <Icon className="w-4 h-4 shrink-0" />
-                      <span className="truncate">{item.label}</span>
+                      <span className="inline-flex items-center gap-2.5 min-w-0">
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {needsContractAction && (
+                        <span
+                          className={`text-xs font-semibold shrink-0 ${
+                            active ? 'text-amber-300' : 'text-amber-700'
+                          }`}
+                        >
+                          Sign
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -915,7 +1138,9 @@ function TrainingWorkspace() {
                   const pendingCount =
                     item.id === 'admin-access'
                       ? accessRequests.filter((r) => r.status === 'pending').length
-                      : 0;
+                      : item.id === 'admin-contracts'
+                        ? allSalesContracts.filter((c) => c.status === 'submitted').length
+                        : 0;
                   return (
                     <button
                       key={item.id}
@@ -1085,6 +1310,14 @@ function TrainingWorkspace() {
               progressMap={userProgress}
               user={user}
               isAdmin={access.isAdmin}
+              salesContractStatus={mySalesContract?.status ?? 'none'}
+              onOpenSalesContract={() =>
+                setActiveTab(
+                  access.isAdmin && !access.hasSalesContractInvite
+                    ? 'admin-contracts'
+                    : 'sales-contract',
+                )
+              }
             />
           )}
 
@@ -1095,6 +1328,15 @@ function TrainingWorkspace() {
               progressMap={userProgress}
               user={user}
               isAdmin={access.isAdmin}
+            />
+          )}
+
+          {activeTab === 'sales-contract' && (
+            <SalesContractForm
+              user={user}
+              contract={mySalesContract}
+              userProfile={myUserProfile}
+              onGoToSalesTrack={access.salesAccess ? () => setActiveTab('sales') : undefined}
             />
           )}
 
@@ -1115,6 +1357,18 @@ function TrainingWorkspace() {
             />
           )}
 
+          {activeTab === 'admin-contracts' && access.isAdmin && (
+            <SalesContractManager
+              contracts={allSalesContracts}
+              userProfiles={allUserProfiles}
+              teamAccessList={teamAccessList}
+              adminsList={adminsList}
+              adminEmail={user.email ?? ''}
+              adminUid={user.uid}
+              isBootstrapAdmin={access.isBootstrapAdmin}
+            />
+          )}
+
           {activeTab === 'admin-analytics' && access.isAdmin && (
             <AnalyticsDashboard
               videos={videos}
@@ -1122,6 +1376,28 @@ function TrainingWorkspace() {
               engagementEvents={engagementEvents}
               loginLogs={loginLogs}
               teamAccessList={teamAccessList}
+            />
+          )}
+
+          {activeTab === 'admin-backups' && access.isAdmin && (
+            <BackupRecoveryManager
+              backupSnapshots={backupSnapshots}
+              videos={videos}
+              users={allUserProfiles}
+              teamAccessList={teamAccessList}
+              adminsList={adminsList}
+              allProgress={allProgress}
+              salesContracts={allSalesContracts}
+              accessRequests={accessRequests}
+              loginLogs={loginLogs}
+              engagementEvents={engagementEvents}
+              adminUid={user.uid}
+              localFileName={localBackupFileName}
+              lastLocalSyncAt={lastLocalSyncAt}
+              localSyncCount={localSyncCount}
+              localSyncError={localSyncError}
+              onLinkLocalFile={handleLinkLocalBackupFile}
+              onDisconnectLocalFile={handleDisconnectLocalBackupFile}
             />
           )}
         </main>

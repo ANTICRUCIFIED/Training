@@ -115,6 +115,37 @@
           "minLength": 0,
           "maxLength": 500
         },
+        "legalName": {
+          "type": "string",
+          "description": "Full name as per legal documents collected on first approved login.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Reachable phone number with country code collected on first approved login.",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "country": {
+          "type": "string",
+          "description": "Country of residence collected on first approved login.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "contactEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Primary contact email ID confirmed on first approved login.",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$"
+        },
+        "onboardingProfileCompletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the user submitted their mandatory first-login legal name, phone, country, and email details."
+        },
         "acceptedLegalAt": {
           "type": "string",
           "format": "date-time",
@@ -556,6 +587,276 @@
         "deviceInfo",
         "createdAt"
       ]
+    },
+    "SalesContract": {
+      "title": "SalesContract",
+      "description": "Sales Team independent contractor agreement invited by bootstrap administrators, completed with basic details, India/International terms acceptance, profile photo, and uploaded signature image, and approved for signed PDF download.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase Google email address of the Sales contractor.",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$"
+        },
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the contractor once submitted (empty while invited).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["invited", "submitted", "approved", "changes_requested"],
+          "description": "Lifecycle status of the Sales contractor agreement."
+        },
+        "contractRefNo": {
+          "type": "string",
+          "description": "Unique reference number assigned to the contract.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "invitedBy": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email of the admin who shared the contract.",
+          "minLength": 5,
+          "maxLength": 254
+        },
+        "invitedNote": {
+          "type": "string",
+          "description": "Optional note from admin when sharing the contract.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "trainingDeadline": {
+          "type": "string",
+          "description": "Optional training module completion deadline communicated in the contract.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Contractor full legal name.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "phone": {
+          "type": "string",
+          "description": "Contractor reachable phone number with country code.",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "countryType": {
+          "type": "string",
+          "enum": ["india", "international"],
+          "description": "Whether the contractor is domiciled in India or internationally outside India."
+        },
+        "countryName": {
+          "type": "string",
+          "description": "Country of residence.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "address": {
+          "type": "string",
+          "description": "Full residential or business address.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Mutually agreed payment method for once/twice monthly payouts.",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "gbpBusinessName": {
+          "type": "string",
+          "description": "Planned or existing Google Business Profile listing title.",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "profilePhotoDataUrl": {
+          "type": "string",
+          "description": "Compressed profile photograph data URL.",
+          "minLength": 0,
+          "maxLength": 200000
+        },
+        "acceptedClauses": {
+          "type": "array",
+          "description": "Bounded list of acknowledged Terms & Conditions clause identifiers (max 20)."
+        },
+        "signatureDataUrl": {
+          "type": "string",
+          "description": "Compressed uploaded signature image data URL.",
+          "minLength": 0,
+          "maxLength": 200000
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the contractor signed and submitted the agreement."
+        },
+        "reviewedBy": {
+          "type": "string",
+          "description": "Email of the administrator who reviewed the contract.",
+          "minLength": 0,
+          "maxLength": 254
+        },
+        "reviewedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of admin approval or change request."
+        },
+        "reviewNote": {
+          "type": "string",
+          "description": "Optional remark entered by the reviewing administrator.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when contract invite was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "email",
+        "uid",
+        "status",
+        "contractRefNo",
+        "invitedBy",
+        "invitedNote",
+        "trainingDeadline",
+        "fullName",
+        "phone",
+        "countryType",
+        "countryName",
+        "address",
+        "paymentMethod",
+        "gbpBusinessName",
+        "profilePhotoDataUrl",
+        "acceptedClauses",
+        "signatureDataUrl",
+        "submittedAt",
+        "reviewedBy",
+        "reviewedAt",
+        "reviewNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CrmContractCheck": {
+      "title": "CrmContractCheck",
+      "description": "Zero-PII approval status flag keyed by SHA-256 hash of lowercase email for cross-project CRM login verification.",
+      "type": "object",
+      "properties": {
+        "approved": {
+          "type": "boolean",
+          "description": "Whether the account is cleared to log into the RAC Forge CRM tool."
+        },
+        "accessMode": {
+          "type": "string",
+          "enum": ["sales_approved", "operations_exempt", "admin_exempt", "revoked"],
+          "description": "Reason the account is allowed or blocked in CRM."
+        },
+        "contractRefNo": {
+          "type": "string",
+          "description": "Optional non-PII contract reference code for approved sales contractors.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last approval sync."
+        }
+      },
+      "required": ["approved", "accessMode", "contractRefNo", "updatedAt"]
+    },
+    "BackupSnapshot": {
+      "title": "BackupSnapshot",
+      "description": "Immutable automatic change-triggered backup snapshot capturing learner and admin mutations across the training portal.",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": ["learner", "admin"],
+          "description": "Whether the change originated from a learner workflow or an administrator workflow."
+        },
+        "collectionName": {
+          "type": "string",
+          "enum": [
+            "users",
+            "videos",
+            "teamAccess",
+            "admins",
+            "progress",
+            "accessRequests",
+            "salesContracts"
+          ],
+          "description": "Primary Firestore collection affected by the state change."
+        },
+        "documentId": {
+          "type": "string",
+          "description": "Identifier of the created, updated, or deleted document.",
+          "minLength": 1,
+          "maxLength": 254
+        },
+        "action": {
+          "type": "string",
+          "enum": ["create", "update", "delete"],
+          "description": "Mutation operation captured by this backup record."
+        },
+        "actorUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who triggered the change.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "actorEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Lowercase email of the user who triggered the change.",
+          "minLength": 5,
+          "maxLength": 254
+        },
+        "summary": {
+          "type": "string",
+          "description": "Human-readable description of the backed-up state change.",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "payloadJson": {
+          "type": "string",
+          "description": "Serialized JSON state snapshot for recovery and auditing.",
+          "minLength": 2,
+          "maxLength": 60000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the automatic backup snapshot was recorded."
+        }
+      },
+      "required": [
+        "scope",
+        "collectionName",
+        "documentId",
+        "action",
+        "actorUid",
+        "actorEmail",
+        "summary",
+        "payloadJson",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -590,6 +891,18 @@
     "/loginLogs/{logId}": {
       "schema": { "$ref": "#/entities/LoginLog" },
       "description": "Append-only login audit trail per user session."
+    },
+    "/salesContracts/{emailId}": {
+      "schema": { "$ref": "#/entities/SalesContract" },
+      "description": "Private Sales Team independent contractor agreements keyed by lowercase email address."
+    },
+    "/crmContractChecks/{emailHash}": {
+      "schema": { "$ref": "#/entities/CrmContractCheck" },
+      "description": "Zero-PII cross-project CRM login verification records keyed by 64-character SHA-256 hex hash of lowercase email."
+    },
+    "/backupSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/BackupSnapshot" },
+      "description": "Immutable automatic change-triggered backup ledger capturing all learner and admin state mutations."
     }
   }
 }

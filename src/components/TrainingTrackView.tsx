@@ -6,6 +6,7 @@ import {
   Clock,
   Download,
   ExternalLink,
+  FileSignature,
   FileText,
   HelpCircle,
   Lock,
@@ -24,7 +25,13 @@ import {
   videoBelongsToTrack,
   type QuizSubmissionResult,
 } from '../services/firestoreService';
-import type { OnboardingStage, TrackSegment, TrainingVideo, UserVideoProgress } from '../types';
+import type {
+  OnboardingStage,
+  SalesContractStatus,
+  TrackSegment,
+  TrainingVideo,
+  UserVideoProgress,
+} from '../types';
 import {
   getDriveExternalUrl,
   getDrivePreviewUrl,
@@ -38,6 +45,8 @@ interface TrainingTrackViewProps {
   progressMap: Record<string, UserVideoProgress>;
   user: User;
   isAdmin: boolean;
+  salesContractStatus?: SalesContractStatus | 'none';
+  onOpenSalesContract?: () => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -53,6 +62,8 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   progressMap,
   user,
   isAdmin,
+  salesContractStatus = 'none',
+  onOpenSalesContract,
 }) => {
   const userEmail = normalizeEmail(user.email ?? '');
 
@@ -70,12 +81,25 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const [completionModalOpen, setCompletionModalOpen] = useState<boolean>(false);
   const [completionModalSource, setCompletionModalSource] = useState<'quiz' | 'video'>('quiz');
 
+  // Sales Team ONLY: After-Onboarding modules require the Sales Contractor Agreement to be signed
+  const requiresSalesContractForPost = track === 'sales' && !(isAdmin && adminUnlockAll);
+  const isSalesContractSigned =
+    salesContractStatus === 'submitted' || salesContractStatus === 'approved';
+
   // Determine unlocked status per module sequentially (Before Onboarding -> After Onboarding)
   const unlockedMap = useMemo(() => {
     const map: Record<string, boolean> = {};
     trackVideos.forEach((video, index) => {
       if (isAdmin && adminUnlockAll) {
         map[video.id] = true;
+        return;
+      }
+      if (
+        requiresSalesContractForPost &&
+        video.onboardingStage === 'post_onboarding' &&
+        !isSalesContractSigned
+      ) {
+        map[video.id] = false;
         return;
       }
       if (index === 0) {
@@ -86,21 +110,33 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       }
     });
     return map;
-  }, [trackVideos, progressMap, isAdmin, adminUnlockAll]);
+  }, [
+    trackVideos,
+    progressMap,
+    isAdmin,
+    adminUnlockAll,
+    requiresSalesContractForPost,
+    isSalesContractSigned,
+  ]);
 
-  // Select first incomplete unlocked video or first video when track changes
+  // Select first incomplete unlocked video or first unlocked video when track changes
   useEffect(() => {
     if (trackVideos.length === 0) {
       setSelectedVideoId(null);
       return;
     }
-    if (selectedVideoId && trackVideos.some((v) => v.id === selectedVideoId)) {
+    if (
+      selectedVideoId &&
+      trackVideos.some((v) => v.id === selectedVideoId) &&
+      unlockedMap[selectedVideoId]
+    ) {
       return;
     }
     const firstIncomplete = trackVideos.find(
       (v) => unlockedMap[v.id] && !progressMap[v.id]?.passed,
     );
-    setSelectedVideoId(firstIncomplete?.id ?? trackVideos[0].id);
+    const firstUnlocked = trackVideos.find((v) => unlockedMap[v.id]);
+    setSelectedVideoId(firstIncomplete?.id ?? firstUnlocked?.id ?? null);
   }, [trackVideos, selectedVideoId, unlockedMap, progressMap]);
 
   const activeVideoIndex = trackVideos.findIndex((v) => v.id === selectedVideoId);
@@ -110,6 +146,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     activeVideoIndex >= 0 && activeVideoIndex + 1 < trackVideos.length
       ? trackVideos[activeVideoIndex + 1]
       : null;
+  const nextVideoLockedByContract = Boolean(
+    nextVideo &&
+      requiresSalesContractForPost &&
+      nextVideo.onboardingStage === 'post_onboarding' &&
+      !isSalesContractSigned,
+  );
 
   useEffect(() => {
     setSelectedAnswers({});
@@ -318,6 +360,47 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         </div>
       </div>
 
+      {/* Sales-Only After-Onboarding Contract Gate Callout */}
+      {requiresSalesContractForPost && !isSalesContractSigned && postVideos.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <FileSignature className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-semibold text-amber-950">
+                {salesContractStatus === 'changes_requested'
+                  ? 'Sales Contract Revision Required to Unlock After-Onboarding Videos'
+                  : salesContractStatus === 'invited'
+                    ? 'Sign Your Sales Contractor Agreement to Unlock After-Onboarding Videos'
+                    : 'After-Onboarding Sales Videos Require a Signed Contractor Agreement'}
+              </p>
+              <p className="text-xs text-amber-900 mt-0.5 leading-relaxed">
+                {salesContractStatus === 'changes_requested'
+                  ? 'An administrator requested updates to your contract submission. Re-sign the agreement to unlock Stage 2 modules.'
+                  : salesContractStatus === 'invited'
+                    ? 'Your contract form is ready. Complete the 3-step agreement and upload your signature to unlock After-Onboarding training.'
+                    : 'Once the primary administrator shares your Sales Contractor Agreement, complete and sign it in the Sales Contract tab to unlock Stage 2 modules.'}
+              </p>
+            </div>
+          </div>
+          {onOpenSalesContract && (
+            <button
+              type="button"
+              onClick={onOpenSalesContract}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSignature className="w-3.5 h-3.5" />
+              <span>
+                {salesContractStatus === 'changes_requested'
+                  ? 'Update & Re-Sign Contract'
+                  : salesContractStatus === 'invited'
+                    ? 'Sign Sales Contract'
+                    : 'Open Sales Contract'}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main Split: Sequential Playlist + Active Player & Quiz */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Module Sequence Grouped by Onboarding Stage */}
@@ -338,6 +421,25 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     {group.passedCount}/{group.items.length} passed
                   </span>
                 </div>
+                {group.key === 'post_onboarding' &&
+                  requiresSalesContractForPost &&
+                  !isSalesContractSigned && (
+                    <div className="px-5 py-2.5 bg-amber-50/70 border-y border-amber-200/70 flex items-center justify-between gap-2 text-xs text-amber-900">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <Lock className="w-3.5 h-3.5 shrink-0 text-amber-700" />
+                        <span>Sign Sales Contract to unlock</span>
+                      </span>
+                      {onOpenSalesContract && (
+                        <button
+                          type="button"
+                          onClick={onOpenSalesContract}
+                          className="font-semibold text-[#0D2C45] underline hover:text-[#1F6E82] whitespace-nowrap cursor-pointer"
+                        >
+                          Open
+                        </button>
+                      )}
+                    </div>
+                  )}
                 <div className="divide-y divide-slate-100">
                   {group.items.map((video) => {
                     const globalIdx = trackVideos.findIndex((v) => v.id === video.id);
@@ -346,6 +448,11 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     const prog = progressMap[video.id];
                     const isPassed = Boolean(prog?.passed);
                     const isSelected = video.id === activeVideo?.id;
+                    const lockedByContract =
+                      !unlocked &&
+                      requiresSalesContractForPost &&
+                      video.onboardingStage === 'post_onboarding' &&
+                      !isSalesContractSigned;
 
                     return (
                       <button
@@ -385,14 +492,18 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                                   ? 'text-emerald-700'
                                   : unlocked
                                     ? 'text-[#1F6E82]'
-                                    : 'text-slate-500'
+                                    : lockedByContract
+                                      ? 'text-amber-700'
+                                      : 'text-slate-500'
                               }`}
                             >
                               {isPassed
                                 ? `Passed · ${prog?.bestScore ?? 100}%`
                                 : unlocked
                                   ? 'Unlocked'
-                                  : 'Locked'}
+                                  : lockedByContract
+                                    ? 'Contract Required'
+                                    : 'Locked'}
                             </span>
                           </div>
                           <p className="text-sm font-medium text-slate-900 mt-1 truncate">
@@ -415,6 +526,30 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         </aside>
 
         {/* Right: Video Player, Optional PDFs & Questionnaire */}
+        {!activeVideo && requiresSalesContractForPost && !isSalesContractSigned && (
+          <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
+            <FileSignature className="w-9 h-9 text-amber-600 mx-auto" />
+            <div className="space-y-1.5">
+              <h2 className="text-base font-bold text-slate-900">
+                Sign Your Sales Contractor Agreement to Begin After-Onboarding Training
+              </h2>
+              <p className="text-sm text-slate-600 max-w-md mx-auto">
+                All currently published videos in the Sales Window belong to the After-Onboarding
+                stage and unlock immediately once you sign and submit your contractor agreement.
+              </p>
+            </div>
+            {onOpenSalesContract && (
+              <button
+                type="button"
+                onClick={onOpenSalesContract}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
+              >
+                <FileSignature className="w-4 h-4" />
+                <span>Go to Sales Contract</span>
+              </button>
+            )}
+          </div>
+        )}
         {activeVideo && (
           <div className="lg:col-span-8 space-y-6">
             {/* Video Player Surface */}
@@ -599,7 +734,9 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     <p className="text-xs mt-0.5 opacity-90">
                       {isActivePassed
                         ? nextVideo
-                          ? `Next level unlocked: ${nextVideo.title}`
+                          ? nextVideoLockedByContract
+                            ? `Sign your Sales Contractor Agreement to unlock After-Onboarding: ${nextVideo.title}`
+                            : `Next level unlocked: ${nextVideo.title}`
                           : 'You have completed all modules currently in this track.'
                         : 'Review the video and adjust your answers to pass.'}
                     </p>
@@ -629,7 +766,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                         <span>View Notes &amp; PDFs</span>
                       </button>
                     )}
-                    {isActivePassed && nextVideo && (
+                    {isActivePassed && nextVideo && !nextVideoLockedByContract && (
                       <button
                         type="button"
                         onClick={() => setSelectedVideoId(nextVideo.id)}
@@ -637,6 +774,16 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                       >
                         <span>Continue to Next Video</span>
                         <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {isActivePassed && nextVideoLockedByContract && onOpenSalesContract && (
+                      <button
+                        type="button"
+                        onClick={onOpenSalesContract}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0D2C45] text-white rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <FileSignature className="w-3.5 h-3.5" />
+                        <span>Sign Contract to Unlock Next</span>
                       </button>
                     )}
                   </div>
@@ -806,7 +953,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
               >
                 Close
               </button>
-              {isActivePassed && nextVideo && (
+              {isActivePassed && nextVideo && !nextVideoLockedByContract && (
                 <button
                   type="button"
                   onClick={() => {
@@ -817,6 +964,19 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                 >
                   <span>Continue to Next Video</span>
                   <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {isActivePassed && nextVideoLockedByContract && onOpenSalesContract && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompletionModalOpen(false);
+                    onOpenSalesContract();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
+                >
+                  <FileSignature className="w-3.5 h-3.5" />
+                  <span>Sign Sales Contract</span>
                 </button>
               )}
             </div>

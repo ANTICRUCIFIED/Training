@@ -90,6 +90,14 @@ service cloud.firestore {
       return url is string && url.size() >= 10 && url.size() <= 500 && url.matches('^https://.+');
     }
 
+    function isValidSha256(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidDataImageUrl(val, maxLen) {
+      return val is string && val.size() <= maxLen && (val == '' || val.matches('^data:image/(png|jpeg|jpg|webp);base64,.+'));
+    }
+
     // -------------------------------------------------------------------------
     // Entity Validation Blueprints
     // -------------------------------------------------------------------------
@@ -120,7 +128,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'acceptedLegalAt', 'acceptedLegalVersion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'legalName', 'phone', 'country', 'contactEmail', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.uid == userId
         && data.uid == request.auth.uid
@@ -128,6 +136,11 @@ service cloud.firestore {
         && data.email == userEmail()
         && data.displayName is string && data.displayName.size() <= 120
         && data.photoURL is string && data.photoURL.size() <= 500
+        && (!('legalName' in data) || (data.legalName is string && data.legalName.size() <= 120))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 80))
+        && (!('contactEmail' in data) || isValidEmailId(data.contactEmail))
+        && (!('onboardingProfileCompletedAt' in data) || data.onboardingProfileCompletedAt is timestamp)
         && (!('acceptedLegalAt' in data) || data.acceptedLegalAt is timestamp)
         && (!('acceptedLegalVersion' in data) || (data.acceptedLegalVersion is string && data.acceptedLegalVersion.size() >= 1 && data.acceptedLegalVersion.size() <= 32))
         && data.createdAt is timestamp
@@ -263,6 +276,79 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidSalesContract(data, emailId) {
+      return data.keys().hasAll(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
+        && isValidEmailId(data.email)
+        && data.email == emailId
+        && data.uid is string && data.uid.size() <= 128 && (data.uid == '' || isValidId(data.uid))
+        && data.status is string && data.status in ['invited', 'submitted', 'approved', 'changes_requested']
+        && data.contractRefNo is string && data.contractRefNo.size() <= 64
+        && isValidEmailId(data.invitedBy)
+        && data.invitedNote is string && data.invitedNote.size() <= 500
+        && data.trainingDeadline is string && data.trainingDeadline.size() <= 80
+        && data.fullName is string && data.fullName.size() <= 120
+        && data.phone is string && data.phone.size() <= 40
+        && data.countryType is string && data.countryType in ['india', 'international']
+        && data.countryName is string && data.countryName.size() <= 80
+        && data.address is string && data.address.size() <= 500
+        && data.paymentMethod is string && data.paymentMethod.size() <= 200
+        && data.gbpBusinessName is string && data.gbpBusinessName.size() <= 160
+        && isValidDataImageUrl(data.profilePhotoDataUrl, 200000)
+        && data.acceptedClauses is list && data.acceptedClauses.size() <= 20
+        && (data.acceptedClauses.size() == 0 || (data.acceptedClauses[0] is string && data.acceptedClauses[0].size() >= 1 && data.acceptedClauses[0].size() <= 64))
+        && isValidDataImageUrl(data.signatureDataUrl, 200000)
+        && (data.submittedAt == null || data.submittedAt is timestamp)
+        && data.reviewedBy is string && data.reviewedBy.size() <= 254
+        && (data.reviewedAt == null || data.reviewedAt is timestamp)
+        && data.reviewNote is string && data.reviewNote.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCrmContractCheck(data) {
+      return data.keys().hasAll(['approved', 'accessMode', 'contractRefNo', 'updatedAt'])
+        && data.keys().hasOnly(['approved', 'accessMode', 'contractRefNo', 'updatedAt'])
+        && data.approved is bool
+        && data.accessMode is string && data.accessMode in ['sales_approved', 'operations_exempt', 'admin_exempt', 'revoked']
+        && data.contractRefNo is string && data.contractRefNo.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBackupSnapshot(data) {
+      return data.keys().hasAll([
+          'scope',
+          'collectionName',
+          'documentId',
+          'action',
+          'actorUid',
+          'actorEmail',
+          'summary',
+          'payloadJson',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'scope',
+          'collectionName',
+          'documentId',
+          'action',
+          'actorUid',
+          'actorEmail',
+          'summary',
+          'payloadJson',
+          'createdAt'
+        ])
+        && data.scope is string && data.scope in ['learner', 'admin']
+        && data.collectionName is string && data.collectionName in ['users', 'videos', 'teamAccess', 'admins', 'progress', 'accessRequests', 'salesContracts']
+        && data.documentId is string && data.documentId.size() >= 1 && data.documentId.size() <= 254
+        && data.action is string && data.action in ['create', 'update', 'delete']
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && isValidEmailId(data.actorEmail)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 60000
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -306,15 +392,17 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && (!('acceptedLegalAt' in incoming()) || incoming().acceptedLegalAt == request.time)
+        && (!('onboardingProfileCompletedAt' in incoming()) || incoming().onboardingProfileCompletedAt == request.time)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'acceptedLegalAt', 'acceptedLegalVersion', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'legalName', 'phone', 'country', 'contactEmail', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'updatedAt'])
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && (!('acceptedLegalAt' in incoming()) || incoming().acceptedLegalAt == request.time || (('acceptedLegalAt' in existing()) && incoming().acceptedLegalAt == existing().acceptedLegalAt))
+        && (!('onboardingProfileCompletedAt' in incoming()) || incoming().onboardingProfileCompletedAt == request.time || (('onboardingProfileCompletedAt' in existing()) && incoming().onboardingProfileCompletedAt == existing().onboardingProfileCompletedAt))
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
       allow delete: if false;
@@ -479,6 +567,93 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // Sales Team Independent Contractor Agreements (PII strictly isolated to owner + admins)
+    match /salesContracts/{emailId} {
+      allow get: if isValidEmailId(emailId) && (isAdmin() || (isSignedIn() && emailId == userEmail()));
+      allow list: if isAdmin();
+      allow create: if isBootstrapAdmin()
+        && isValidEmailId(emailId)
+        && isValidSalesContract(incoming(), emailId)
+        && incoming().status == 'invited'
+        && incoming().invitedBy == userEmail()
+        && incoming().uid == ''
+        && incoming().submittedAt == null
+        && incoming().reviewedBy == ''
+        && incoming().reviewedAt == null
+        && incoming().reviewNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidEmailId(emailId)
+        && isValidSalesContract(incoming(), emailId)
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Bootstrap Admin (racforge@gmail.com / sankhyayan@gmail.com) reviews, approves, requests changes, or updates invite details
+          (
+            isBootstrapAdmin()
+            && incoming().uid == existing().uid
+            && incoming().invitedBy == existing().invitedBy
+            && incoming().profilePhotoDataUrl == existing().profilePhotoDataUrl
+            && incoming().signatureDataUrl == existing().signatureDataUrl
+            && incoming().submittedAt == existing().submittedAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'contractRefNo', 'invitedNote', 'trainingDeadline', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt'])
+          )
+          // Action 2: Invited Sales contractor signs and submits the agreement
+          || (
+            emailId == userEmail()
+            && existing().status in ['invited', 'changes_requested']
+            && incoming().status == 'submitted'
+            && incoming().uid == request.auth.uid
+            && incoming().invitedBy == existing().invitedBy
+            && incoming().invitedNote == existing().invitedNote
+            && incoming().trainingDeadline == existing().trainingDeadline
+            && incoming().contractRefNo == existing().contractRefNo
+            && incoming().fullName.size() >= 2
+            && incoming().phone.size() >= 6
+            && incoming().countryName.size() >= 2
+            && incoming().address.size() >= 8
+            && incoming().paymentMethod.size() >= 2
+            && incoming().profilePhotoDataUrl.size() >= 30
+            && incoming().signatureDataUrl.size() >= 30
+            && incoming().acceptedClauses.size() >= 8
+            && incoming().submittedAt == request.time
+            && incoming().reviewedBy == ''
+            && incoming().reviewedAt == null
+            && incoming().reviewNote == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'status', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt'])
+          )
+        );
+      allow delete: if isBootstrapAdmin() && isValidEmailId(emailId);
+    }
+
+    // Zero-PII Cross-Project CRM Contract Approval Lookup (keyed by SHA-256 hex of lowercase email)
+    match /crmContractChecks/{emailHash} {
+      allow get: if isValidSha256(emailHash);
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && isValidSha256(emailHash)
+        && isValidCrmContractCheck(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidSha256(emailHash);
+    }
+
+    // Immutable Automatic Change-Triggered Backup Snapshots
+    match /backupSnapshots/{snapshotId} {
+      allow get: if isValidId(snapshotId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(snapshotId)
+        && isValidBackupSnapshot(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().actorEmail == userEmail()
+        && (isAdmin() || (incoming().scope == 'learner' && incoming().collectionName in ['users', 'progress', 'accessRequests', 'salesContracts'] && incoming().action in ['create', 'update']))
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
     }
   }
 }

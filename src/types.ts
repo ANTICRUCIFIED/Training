@@ -21,6 +21,16 @@ export const BLUEPRINT_LIMITS = {
   POPUP_TEXT_MAX: 2000,
   QUESTION_MAX: 500,
   OPTION_MAX: 300,
+  CONTRACT_PHONE_MAX: 40,
+  CONTRACT_COUNTRY_MAX: 80,
+  CONTRACT_ADDRESS_MAX: 500,
+  CONTRACT_PAYMENT_MAX: 200,
+  CONTRACT_GBP_MAX: 160,
+  CONTRACT_NOTE_MAX: 500,
+  CONTRACT_DEADLINE_MAX: 80,
+  CONTRACT_IMAGE_DATA_URL_MAX: 200000,
+  BACKUP_SUMMARY_MAX: 240,
+  BACKUP_PAYLOAD_MAX: 60000,
   EMAIL_PATTERN: /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/,
   ID_PATTERN: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -83,6 +93,11 @@ export interface UserProfileRecord {
   email: string;
   displayName: string;
   photoURL: string;
+  legalName: string;
+  phone: string;
+  country: string;
+  contactEmail: string;
+  onboardingProfileCompletedAt: Timestamp | null;
   acceptedLegalAt?: Timestamp | null;
   acceptedLegalVersion?: string;
   createdAt: Timestamp | null;
@@ -129,10 +144,12 @@ export interface EngagementEvent {
 
 export interface AuthAccessState {
   isAdmin: boolean;
+  isBootstrapAdmin: boolean;
   operationsAccess: boolean;
   salesAccess: boolean;
   customAccess: boolean;
   hasDirectCustomVideos: boolean;
+  hasSalesContractInvite: boolean;
 }
 
 export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
@@ -169,5 +186,79 @@ export interface LoginLogRecord {
   accessRole: LoginAccessRole;
   status: LoginStatus;
   deviceInfo: string;
+  createdAt: Timestamp | null;
+}
+
+export type SalesContractStatus = 'invited' | 'submitted' | 'approved' | 'changes_requested';
+export type ContractCountryType = 'india' | 'international';
+export type CrmAccessMode = 'sales_approved' | 'operations_exempt' | 'admin_exempt' | 'revoked';
+
+export interface SalesContractRecord {
+  email: string;
+  uid: string;
+  status: SalesContractStatus;
+  contractRefNo: string;
+  invitedBy: string;
+  invitedNote: string;
+  trainingDeadline: string;
+  fullName: string;
+  phone: string;
+  countryType: ContractCountryType;
+  countryName: string;
+  address: string;
+  paymentMethod: string;
+  gbpBusinessName: string;
+  profilePhotoDataUrl: string;
+  acceptedClauses: string[];
+  signatureDataUrl: string;
+  submittedAt: Timestamp | null;
+  reviewedBy: string;
+  reviewedAt: Timestamp | null;
+  reviewNote: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface SalesContractSubmissionInput {
+  fullName: string;
+  phone: string;
+  countryType: ContractCountryType;
+  countryName: string;
+  address: string;
+  paymentMethod: string;
+  gbpBusinessName: string;
+  profilePhotoDataUrl: string;
+  acceptedClauses: string[];
+  signatureDataUrl: string;
+}
+
+export interface OnboardingProfileInput {
+  legalName: string;
+  phone: string;
+  country: string;
+  contactEmail: string;
+}
+
+export type BackupScope = 'learner' | 'admin';
+export type BackupAction = 'create' | 'update' | 'delete';
+export type BackupCollectionName =
+  | 'users'
+  | 'videos'
+  | 'teamAccess'
+  | 'admins'
+  | 'progress'
+  | 'accessRequests'
+  | 'salesContracts';
+
+export interface BackupSnapshotRecord {
+  id: string;
+  scope: BackupScope;
+  collectionName: BackupCollectionName;
+  documentId: string;
+  action: BackupAction;
+  actorUid: string;
+  actorEmail: string;
+  summary: string;
+  payloadJson: string;
   createdAt: Timestamp | null;
 }

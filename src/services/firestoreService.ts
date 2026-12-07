@@ -5,6 +5,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -16,6 +17,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
+  auth,
   BOOTSTRAP_ADMIN_EMAILS,
   db,
   handleFirestoreError,
@@ -27,21 +29,127 @@ import {
   type AccessRequestStatus,
   type AdminUserRecord,
   type AuthAccessState,
+  type BackupAction,
+  type BackupCollectionName,
+  type BackupScope,
+  type BackupSnapshotRecord,
   type CompletionPopupTrigger,
+  type ContractCountryType,
+  type CrmAccessMode,
   type EngagementEvent,
   type LoginAccessRole,
   type LoginLogRecord,
   type LoginStatus,
+  type OnboardingProfileInput,
   type OnboardingStage,
   type PdfResource,
   type QuizQuestion,
+  type SalesContractRecord,
+  type SalesContractStatus,
+  type SalesContractSubmissionInput,
   type Segment,
   type TeamAccessRecord,
   type TrackOrdersMap,
   type TrackSegment,
   type TrainingVideo,
+  type UserProfileRecord,
   type UserVideoProgress,
 } from '../types';
+import { hashEmailSha256 } from '../utils/contractTerms';
+
+function sanitizeForBackup(value: unknown, depth = 0): unknown {
+  if (depth > 8) return '[max_depth]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    if (value.startsWith('data:image/') && value.length > 500) {
+      return `[image_data_preserved_in_source_doc:${value.length}_chars]`;
+    }
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeForBackup(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.toDate === 'function') {
+      try {
+        return (obj.toDate as () => Date)().toISOString();
+      } catch {
+        return null;
+      }
+    }
+    // Skip Firestore FieldValue sentinels (e.g. serverTimestamp)
+    if (typeof obj._methodName === 'string') {
+      return new Date().toISOString();
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined) continue;
+      out[k] = sanitizeForBackup(v, depth + 1);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function serializeBackupPayload(payload: unknown): string {
+  try {
+    const cleaned = sanitizeForBackup(payload);
+    const json = JSON.stringify(cleaned);
+    if (!json || json.length < 2) return '{}';
+    if (json.length <= BLUEPRINT_LIMITS.BACKUP_PAYLOAD_MAX) {
+      return json;
+    }
+    return JSON.stringify({
+      truncated: true,
+      originalLength: json.length,
+      preview: json.slice(0, BLUEPRINT_LIMITS.BACKUP_PAYLOAD_MAX - 200),
+    });
+  } catch {
+    return '{"error":"unserializable_payload"}';
+  }
+}
+
+async function recordAutoBackup(params: {
+  scope: BackupScope;
+  collectionName: BackupCollectionName;
+  documentId: string;
+  action: BackupAction;
+  summary: string;
+  payload: unknown;
+  actorUid?: string;
+  actorEmail?: string;
+}): Promise<void> {
+  const currentUser = auth.currentUser;
+  const uid = (params.actorUid || currentUser?.uid || '').trim().slice(0, 128);
+  const email = normalizeEmail(params.actorEmail || currentUser?.email || '');
+  if (!uid || !isValidEmail(email)) return;
+
+  const snapshotId = makeSafeId('bkp');
+  const documentId = params.documentId.trim().slice(0, 254) || 'record';
+  const summary =
+    params.summary.trim().slice(0, BLUEPRINT_LIMITS.BACKUP_SUMMARY_MAX) ||
+    `${params.action} ${params.collectionName}/${documentId}`;
+
+  try {
+    await setDoc(doc(db, 'backupSnapshots', snapshotId), {
+      scope: params.scope,
+      collectionName: params.collectionName,
+      documentId,
+      action: params.action,
+      actorUid: uid,
+      actorEmail: email,
+      summary,
+      payloadJson: serializeBackupPayload(params.payload),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    // Auto-backup must never block primary learner or admin actions
+    console.warn('Automatic cloud backup skipped:', err);
+  }
+}
 
 function makeSafeId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 10);
@@ -264,11 +372,45 @@ function mapVideoDoc(d: QueryDocumentSnapshot): TrainingVideo {
   };
 }
 
+function mapUserProfileData(
+  id: string,
+  data: Record<string, unknown>,
+): UserProfileRecord {
+  return {
+    uid: String(data.uid ?? id),
+    email: normalizeEmail(String(data.email ?? '')),
+    displayName: String(data.displayName ?? ''),
+    photoURL: String(data.photoURL ?? ''),
+    legalName: String(data.legalName ?? ''),
+    phone: String(data.phone ?? ''),
+    country: String(data.country ?? ''),
+    contactEmail: normalizeEmail(String(data.contactEmail ?? data.email ?? '')),
+    onboardingProfileCompletedAt:
+      (data.onboardingProfileCompletedAt as UserProfileRecord['onboardingProfileCompletedAt']) ??
+      null,
+    acceptedLegalAt:
+      (data.acceptedLegalAt as UserProfileRecord['acceptedLegalAt']) ?? null,
+    acceptedLegalVersion: String(data.acceptedLegalVersion ?? ''),
+    createdAt: (data.createdAt as UserProfileRecord['createdAt']) ?? null,
+    updatedAt: (data.updatedAt as UserProfileRecord['updatedAt']) ?? null,
+  };
+}
+
 export async function syncSignedInUserProfile(
   user: User,
   recordAcceptanceNow = false,
-): Promise<{ hasAcceptedLegal: boolean }> {
-  if (!user.email) return { hasAcceptedLegal: false };
+): Promise<{
+  hasAcceptedLegal: boolean;
+  hasCompletedOnboardingProfile: boolean;
+  profile: UserProfileRecord | null;
+}> {
+  if (!user.email) {
+    return {
+      hasAcceptedLegal: false,
+      hasCompletedOnboardingProfile: false,
+      profile: null,
+    };
+  }
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   const safeName = (user.displayName ?? '').trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
@@ -278,9 +420,17 @@ export async function syncSignedInUserProfile(
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      const data = snap.data() as { acceptedLegalAt?: unknown; acceptedLegalVersion?: string };
+      const rawData = snap.data() as Record<string, unknown>;
+      const profile = mapUserProfileData(snap.id, rawData);
       const alreadyAccepted = Boolean(
-        data.acceptedLegalAt && data.acceptedLegalVersion === LEGAL_POLICY_VERSION,
+        profile.acceptedLegalAt && profile.acceptedLegalVersion === LEGAL_POLICY_VERSION,
+      );
+      const hasCompletedOnboardingProfile = Boolean(
+        profile.onboardingProfileCompletedAt &&
+          profile.legalName.trim().length >= 2 &&
+          profile.phone.trim().length >= 6 &&
+          profile.country.trim().length >= 2 &&
+          isValidEmail(profile.contactEmail || profile.email),
       );
       const updatePayload: Record<string, unknown> = {
         displayName: safeName,
@@ -292,7 +442,33 @@ export async function syncSignedInUserProfile(
         updatePayload.acceptedLegalVersion = LEGAL_POLICY_VERSION;
       }
       await updateDoc(ref, updatePayload);
-      return { hasAcceptedLegal: alreadyAccepted || recordAcceptanceNow };
+      if (!alreadyAccepted && recordAcceptanceNow) {
+        void recordAutoBackup({
+          scope: 'learner',
+          collectionName: 'users',
+          documentId: user.uid,
+          action: 'update',
+          summary: `Accepted Terms & Privacy (${LEGAL_POLICY_VERSION}) — ${email}`,
+          payload: {
+            uid: user.uid,
+            email,
+            displayName: safeName,
+            acceptedLegalVersion: LEGAL_POLICY_VERSION,
+            acceptedAtIso: new Date().toISOString(),
+          },
+          actorUid: user.uid,
+          actorEmail: email,
+        });
+      }
+      return {
+        hasAcceptedLegal: alreadyAccepted || recordAcceptanceNow,
+        hasCompletedOnboardingProfile,
+        profile: {
+          ...profile,
+          displayName: safeName,
+          photoURL: safePhoto,
+        },
+      };
     } else {
       const createPayload: Record<string, unknown> = {
         uid: user.uid,
@@ -307,11 +483,148 @@ export async function syncSignedInUserProfile(
         createPayload.acceptedLegalVersion = LEGAL_POLICY_VERSION;
       }
       await setDoc(ref, createPayload);
-      return { hasAcceptedLegal: recordAcceptanceNow };
+      void recordAutoBackup({
+        scope: 'learner',
+        collectionName: 'users',
+        documentId: user.uid,
+        action: 'create',
+        summary: recordAcceptanceNow
+          ? `New account created & accepted Terms/Privacy — ${email}`
+          : `New user profile initialized — ${email}`,
+        payload: {
+          uid: user.uid,
+          email,
+          displayName: safeName,
+          acceptedLegal: recordAcceptanceNow,
+          acceptedLegalVersion: recordAcceptanceNow ? LEGAL_POLICY_VERSION : '',
+        },
+        actorUid: user.uid,
+        actorEmail: email,
+      });
+      return {
+        hasAcceptedLegal: recordAcceptanceNow,
+        hasCompletedOnboardingProfile: false,
+        profile: {
+          uid: user.uid,
+          email,
+          displayName: safeName,
+          photoURL: safePhoto,
+          legalName: '',
+          phone: '',
+          country: '',
+          contactEmail: email,
+          onboardingProfileCompletedAt: null,
+          acceptedLegalAt: null,
+          acceptedLegalVersion: recordAcceptanceNow ? LEGAL_POLICY_VERSION : '',
+          createdAt: null,
+          updatedAt: null,
+        },
+      };
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function saveOnboardingProfile(
+  user: User,
+  input: OnboardingProfileInput,
+): Promise<UserProfileRecord> {
+  if (!user.email) {
+    throw new Error('Verified Google account email is required.');
+  }
+  const legalName = input.legalName.trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+  const phone = input.phone.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_PHONE_MAX);
+  const country = input.country.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_COUNTRY_MAX);
+  const contactEmail = normalizeEmail(input.contactEmail);
+
+  if (legalName.length < 2) {
+    throw new Error('Please enter your full name as per your legal documents.');
+  }
+  if (phone.length < 6) {
+    throw new Error('Please enter a valid phone number including country code.');
+  }
+  if (country.length < 2) {
+    throw new Error('Please select or enter your country.');
+  }
+  if (!isValidEmail(contactEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+
+  const path = `users/${user.uid}`;
+  const ref = doc(db, 'users', user.uid);
+  try {
+    await updateDoc(ref, {
+      legalName,
+      phone,
+      country,
+      contactEmail,
+      onboardingProfileCompletedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'learner',
+      collectionName: 'users',
+      documentId: user.uid,
+      action: 'update',
+      summary: `Saved onboarding legal/contact details — ${legalName} (${country})`,
+      payload: {
+        uid: user.uid,
+        email: normalizeEmail(user.email),
+        legalName,
+        phone,
+        country,
+        contactEmail,
+        onboardingProfileCompletedAtIso: new Date().toISOString(),
+      },
+      actorUid: user.uid,
+      actorEmail: user.email,
+    });
+    const updatedSnap = await getDoc(ref);
+    if (updatedSnap.exists()) {
+      return mapUserProfileData(updatedSnap.id, updatedSnap.data() as Record<string, unknown>);
+    }
+    return {
+      uid: user.uid,
+      email: normalizeEmail(user.email),
+      displayName: (user.displayName ?? '').trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX),
+      photoURL: (user.photoURL ?? '').trim().slice(0, 500),
+      legalName,
+      phone,
+      country,
+      contactEmail,
+      onboardingProfileCompletedAt: null,
+      acceptedLegalAt: null,
+      acceptedLegalVersion: LEGAL_POLICY_VERSION,
+      createdAt: null,
+      updatedAt: null,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeAllUserProfiles(
+  onData: (profiles: UserProfileRecord[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'users'), limit(500));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const rows = snapshot.docs.map((d) =>
+        mapUserProfileData(d.id, d.data() as Record<string, unknown>),
+      );
+      rows.sort((a, b) => {
+        const aSec = a.onboardingProfileCompletedAt?.seconds ?? a.createdAt?.seconds ?? 0;
+        const bSec = b.onboardingProfileCompletedAt?.seconds ?? b.createdAt?.seconds ?? 0;
+        return bSec - aSec;
+      });
+      onData(rows);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'users');
+    },
+  );
 }
 
 export async function recordLegalAcceptance(user: User): Promise<void> {
@@ -324,6 +637,21 @@ export async function recordLegalAcceptance(user: User): Promise<void> {
       acceptedLegalVersion: LEGAL_POLICY_VERSION,
       updatedAt: serverTimestamp(),
     });
+    void recordAutoBackup({
+      scope: 'learner',
+      collectionName: 'users',
+      documentId: user.uid,
+      action: 'update',
+      summary: `Confirmed Terms & Privacy Policy (${LEGAL_POLICY_VERSION}) — ${normalizeEmail(user.email)}`,
+      payload: {
+        uid: user.uid,
+        email: normalizeEmail(user.email),
+        acceptedLegalVersion: LEGAL_POLICY_VERSION,
+        acceptedAtIso: new Date().toISOString(),
+      },
+      actorUid: user.uid,
+      actorEmail: user.email,
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -333,14 +661,17 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
   if (!user.email || !user.emailVerified) {
     return {
       isAdmin: false,
+      isBootstrapAdmin: false,
       operationsAccess: false,
       salesAccess: false,
       customAccess: false,
       hasDirectCustomVideos: false,
+      hasSalesContractInvite: false,
     };
   }
   const email = normalizeEmail(user.email);
-  let isAdmin = (BOOTSTRAP_ADMIN_EMAILS as readonly string[]).includes(email);
+  const isBootstrapAdmin = (BOOTSTRAP_ADMIN_EMAILS as readonly string[]).includes(email);
+  let isAdmin = isBootstrapAdmin;
 
   if (!isAdmin) {
     const adminPath = `admins/${email}`;
@@ -379,12 +710,32 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
         hasDirectCustomVideos = true;
       }
     } catch (error) {
-      // Never block login or Sales BDM access request creation if customEmails lookup fails
       console.warn('Direct custom video lookup skipped:', error);
     }
   }
 
-  return { isAdmin, operationsAccess, salesAccess, customAccess, hasDirectCustomVideos };
+  // Check if the user has been invited to sign a Sales Contractor Agreement
+  let hasSalesContractInvite = false;
+  if (!isAdmin) {
+    try {
+      const contractSnap = await getDoc(doc(db, 'salesContracts', email));
+      if (contractSnap.exists()) {
+        hasSalesContractInvite = true;
+      }
+    } catch (error) {
+      console.warn('Sales contract lookup skipped:', error);
+    }
+  }
+
+  return {
+    isAdmin,
+    isBootstrapAdmin,
+    operationsAccess,
+    salesAccess,
+    customAccess,
+    hasDirectCustomVideos,
+    hasSalesContractInvite,
+  };
 }
 
 export function subscribeTrainingVideos(
@@ -681,7 +1032,13 @@ export async function grantTeamAccessEmails(
     const ref = doc(db, 'teamAccess', email);
     try {
       const snap = await getDoc(ref);
-      if (snap.exists()) {
+      const existed = snap.exists();
+      const prevData = existed ? (snap.data() as Partial<TeamAccessRecord>) : {};
+      const nextOps = team === 'operations' ? true : Boolean(prevData.operationsAccess);
+      const nextSales = team === 'sales' ? true : Boolean(prevData.salesAccess);
+      const nextCustom = team === 'custom' ? true : Boolean(prevData.customAccess);
+
+      if (existed) {
         await updateDoc(ref, {
           [fieldName]: true,
           updatedBy: adminUid,
@@ -700,6 +1057,27 @@ export async function grantTeamAccessEmails(
         });
       }
       added.push(email);
+      void recordAutoBackup({
+        scope: 'admin',
+        collectionName: 'teamAccess',
+        documentId: email,
+        action: existed ? 'update' : 'create',
+        summary: `Granted ${team} window access to ${email}`,
+        payload: {
+          email,
+          displayName: String(prevData.displayName ?? ''),
+          operationsAccess: nextOps,
+          salesAccess: nextSales,
+          customAccess: nextCustom,
+          grantedTeam: team,
+          updatedBy: adminUid,
+        },
+        actorUid: adminUid,
+      });
+      // Operations Team is exempt from Sales Contract gate in the CRM
+      if (team === 'operations') {
+        void syncCrmContractCheck(email, true, 'operations_exempt', '');
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -723,8 +1101,9 @@ export async function revokeTeamAccessEmail(
     const nextOps = team === 'operations' ? false : Boolean(current.operationsAccess);
     const nextSales = team === 'sales' ? false : Boolean(current.salesAccess);
     const nextCustom = team === 'custom' ? false : Boolean(current.customAccess);
+    const deletedCompletely = !nextOps && !nextSales && !nextCustom;
 
-    if (!nextOps && !nextSales && !nextCustom) {
+    if (deletedCompletely) {
       await deleteDoc(ref);
     } else {
       await updateDoc(ref, {
@@ -734,6 +1113,55 @@ export async function revokeTeamAccessEmail(
         updatedBy: adminUid,
         updatedAt: serverTimestamp(),
       });
+    }
+
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'teamAccess',
+      documentId: email,
+      action: deletedCompletely ? 'delete' : 'update',
+      summary: `Revoked ${team} access from ${email}${deletedCompletely ? ' (record removed)' : ''}`,
+      payload: {
+        email,
+        revokedTeam: team,
+        previous: {
+          email,
+          displayName: String(current.displayName ?? ''),
+          operationsAccess: Boolean(current.operationsAccess),
+          salesAccess: Boolean(current.salesAccess),
+          customAccess: Boolean(current.customAccess),
+        },
+        next: {
+          operationsAccess: nextOps,
+          salesAccess: nextSales,
+          customAccess: nextCustom,
+        },
+      },
+      actorUid: adminUid,
+    });
+
+    // If Operations access was revoked, re-evaluate CRM contract check (keep approved if admin or approved sales contract)
+    if (team === 'operations') {
+      const isBoot = (BOOTSTRAP_ADMIN_EMAILS as readonly string[]).includes(email);
+      if (!isBoot) {
+        try {
+          const contractSnap = await getDoc(doc(db, 'salesContracts', email));
+          const approvedContract =
+            contractSnap.exists() && contractSnap.data().status === 'approved';
+          if (approvedContract) {
+            await syncCrmContractCheck(
+              email,
+              true,
+              'sales_approved',
+              String(contractSnap.data().contractRefNo ?? ''),
+            );
+          } else {
+            await syncCrmContractCheck(email, false, 'revoked', '');
+          }
+        } catch {
+          // Non-fatal sync
+        }
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -752,6 +1180,16 @@ export async function addAdminEmail(emailInput: string, adminUid: string): Promi
       addedBy: adminUid,
       createdAt: serverTimestamp(),
     });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'admins',
+      documentId: email,
+      action: 'create',
+      summary: `Added administrator account: ${email}`,
+      payload: { email, addedBy: adminUid },
+      actorUid: adminUid,
+    });
+    void syncCrmContractCheck(email, true, 'admin_exempt', '');
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -765,6 +1203,14 @@ export async function removeAdminEmail(emailInput: string): Promise<void> {
   const path = `admins/${email}`;
   try {
     await deleteDoc(doc(db, 'admins', email));
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'admins',
+      documentId: email,
+      action: 'delete',
+      summary: `Removed administrator account: ${email}`,
+      payload: { email },
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -922,6 +1368,21 @@ export async function shiftConflictingVideosDown(
         orderIndex: patch.orderIndex,
         updatedAt: serverTimestamp(),
       });
+      const existingVid = existingVideos.find((v) => v.id === videoId);
+      void recordAutoBackup({
+        scope: 'admin',
+        collectionName: 'videos',
+        documentId: videoId,
+        action: 'update',
+        summary: `Reordered video "${existingVid?.title ?? videoId}" to order #${patch.orderIndex}`,
+        payload: existingVid
+          ? {
+              ...existingVid,
+              trackOrders: patch.trackOrders,
+              orderIndex: patch.orderIndex,
+            }
+          : { id: videoId, trackOrders: patch.trackOrders, orderIndex: patch.orderIndex },
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
     }
@@ -943,32 +1404,67 @@ export async function createTrainingVideo(
     cleanCustomEmails,
   );
   const cleanPdfs = sanitizePdfResources(input.pdfResources);
+  const safeTitle = input.title.trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
+  const safeDescription = input.description.trim().slice(0, BLUEPRINT_LIMITS.DESCRIPTION_MAX);
+  const safeDriveUrl = input.driveUrl.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_URL_MAX);
+  const safeDriveFileId = input.driveFileId.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_FILE_ID_MAX);
+  const safePopupTitle = input.completionPopupTitle
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.POPUP_TITLE_MAX);
+  const safePopupText = input.completionPopupText
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX);
+  const safePassingScore = Math.max(1, Math.min(100, Math.trunc(input.passingScore)));
+  const safeQuestions = sanitizeQuestions(input.questions);
 
   try {
     await setDoc(doc(db, 'videos', videoId), {
-      title: input.title.trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
-      description: input.description.trim().slice(0, BLUEPRINT_LIMITS.DESCRIPTION_MAX),
-      driveUrl: input.driveUrl.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_URL_MAX),
-      driveFileId: input.driveFileId.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_FILE_ID_MAX),
+      title: safeTitle,
+      description: safeDescription,
+      driveUrl: safeDriveUrl,
+      driveFileId: safeDriveFileId,
       segment,
       audiences: cleanAudiences,
       trackOrders: cleanTrackOrders,
       onboardingStage: input.onboardingStage,
       customEmails: cleanCustomEmails,
       pdfResources: cleanPdfs,
-      completionPopupTitle: input.completionPopupTitle
-        .trim()
-        .slice(0, BLUEPRINT_LIMITS.POPUP_TITLE_MAX),
-      completionPopupText: input.completionPopupText
-        .trim()
-        .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX),
+      completionPopupTitle: safePopupTitle,
+      completionPopupText: safePopupText,
       completionPopupTrigger: input.completionPopupTrigger,
       orderIndex: fallbackOrderIndex,
-      passingScore: Math.max(1, Math.min(100, Math.trunc(input.passingScore))),
-      questions: sanitizeQuestions(input.questions),
+      passingScore: safePassingScore,
+      questions: safeQuestions,
       createdBy: adminUid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'videos',
+      documentId: videoId,
+      action: 'create',
+      summary: `Created training video "${safeTitle}" (${cleanAudiences.join(', ') || segment})`,
+      payload: {
+        id: videoId,
+        title: safeTitle,
+        description: safeDescription,
+        driveUrl: safeDriveUrl,
+        driveFileId: safeDriveFileId,
+        segment,
+        audiences: cleanAudiences,
+        trackOrders: cleanTrackOrders,
+        onboardingStage: input.onboardingStage,
+        customEmails: cleanCustomEmails,
+        pdfResources: cleanPdfs,
+        completionPopupTitle: safePopupTitle,
+        completionPopupText: safePopupText,
+        completionPopupTrigger: input.completionPopupTrigger,
+        orderIndex: fallbackOrderIndex,
+        passingScore: safePassingScore,
+        questions: safeQuestions,
+      },
+      actorUid: adminUid,
     });
     return videoId;
   } catch (error) {
@@ -990,30 +1486,64 @@ export async function updateTrainingVideo(
     cleanCustomEmails,
   );
   const cleanPdfs = sanitizePdfResources(input.pdfResources);
+  const safeTitle = input.title.trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
+  const safeDescription = input.description.trim().slice(0, BLUEPRINT_LIMITS.DESCRIPTION_MAX);
+  const safeDriveUrl = input.driveUrl.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_URL_MAX);
+  const safeDriveFileId = input.driveFileId.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_FILE_ID_MAX);
+  const safePopupTitle = input.completionPopupTitle
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.POPUP_TITLE_MAX);
+  const safePopupText = input.completionPopupText
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX);
+  const safePassingScore = Math.max(1, Math.min(100, Math.trunc(input.passingScore)));
+  const safeQuestions = sanitizeQuestions(input.questions);
 
   try {
     await updateDoc(doc(db, 'videos', videoId), {
-      title: input.title.trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
-      description: input.description.trim().slice(0, BLUEPRINT_LIMITS.DESCRIPTION_MAX),
-      driveUrl: input.driveUrl.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_URL_MAX),
-      driveFileId: input.driveFileId.trim().slice(0, BLUEPRINT_LIMITS.DRIVE_FILE_ID_MAX),
+      title: safeTitle,
+      description: safeDescription,
+      driveUrl: safeDriveUrl,
+      driveFileId: safeDriveFileId,
       segment,
       audiences: cleanAudiences,
       trackOrders: cleanTrackOrders,
       onboardingStage: input.onboardingStage,
       customEmails: cleanCustomEmails,
       pdfResources: cleanPdfs,
-      completionPopupTitle: input.completionPopupTitle
-        .trim()
-        .slice(0, BLUEPRINT_LIMITS.POPUP_TITLE_MAX),
-      completionPopupText: input.completionPopupText
-        .trim()
-        .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX),
+      completionPopupTitle: safePopupTitle,
+      completionPopupText: safePopupText,
       completionPopupTrigger: input.completionPopupTrigger,
       orderIndex: fallbackOrderIndex,
-      passingScore: Math.max(1, Math.min(100, Math.trunc(input.passingScore))),
-      questions: sanitizeQuestions(input.questions),
+      passingScore: safePassingScore,
+      questions: safeQuestions,
       updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'videos',
+      documentId: videoId,
+      action: 'update',
+      summary: `Updated training video "${safeTitle}"`,
+      payload: {
+        id: videoId,
+        title: safeTitle,
+        description: safeDescription,
+        driveUrl: safeDriveUrl,
+        driveFileId: safeDriveFileId,
+        segment,
+        audiences: cleanAudiences,
+        trackOrders: cleanTrackOrders,
+        onboardingStage: input.onboardingStage,
+        customEmails: cleanCustomEmails,
+        pdfResources: cleanPdfs,
+        completionPopupTitle: safePopupTitle,
+        completionPopupText: safePopupText,
+        completionPopupTrigger: input.completionPopupTrigger,
+        orderIndex: fallbackOrderIndex,
+        passingScore: safePassingScore,
+        questions: safeQuestions,
+      },
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1022,8 +1552,29 @@ export async function updateTrainingVideo(
 
 export async function deleteTrainingVideo(videoId: string): Promise<void> {
   const path = `videos/${videoId}`;
+  const ref = doc(db, 'videos', videoId);
   try {
-    await deleteDoc(doc(db, 'videos', videoId));
+    let existingPayload: Record<string, unknown> = { id: videoId };
+    let existingTitle = videoId;
+    try {
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, unknown>;
+        existingPayload = { id: videoId, ...data };
+        existingTitle = String(data.title ?? videoId);
+      }
+    } catch {
+      // Proceed even if pre-read fails
+    }
+    await deleteDoc(ref);
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'videos',
+      documentId: videoId,
+      action: 'delete',
+      summary: `Deleted training video "${existingTitle}" (full copy preserved for restore)`,
+      payload: existingPayload,
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1229,6 +1780,30 @@ export async function submitQuestionnaireAttempt(
     handleFirestoreError(error, OperationType.CREATE, `engagementEvents/${eventId}`);
   }
 
+  void recordAutoBackup({
+    scope: 'learner',
+    collectionName: 'progress',
+    documentId: progressId,
+    action: 'update',
+    summary: `${passedNow ? 'Passed' : 'Attempted'} quiz for "${video.title.slice(0, 80)}" (${score}%) — ${email}`,
+    payload: {
+      progressId,
+      uid: user.uid,
+      userEmail: email,
+      userName,
+      videoId: video.id,
+      videoTitle: video.title,
+      segment: video.segment,
+      score,
+      correctCount,
+      totalQuestions,
+      passed: passedNow,
+      submittedAtIso: new Date().toISOString(),
+    },
+    actorUid: user.uid,
+    actorEmail: email,
+  });
+
   return {
     score,
     correctCount,
@@ -1302,6 +1877,24 @@ export async function ensureSalesAccessRequest(
       updatedAt: serverTimestamp(),
     });
 
+    void recordAutoBackup({
+      scope: 'learner',
+      collectionName: 'accessRequests',
+      documentId: email,
+      action: 'create',
+      summary: `Submitted Sales Team (BDM) access request — ${email}`,
+      payload: {
+        uid: user.uid,
+        email,
+        displayName: safeName,
+        requestedTeam: 'sales',
+        note: safeNote,
+        status: 'pending',
+      },
+      actorUid: user.uid,
+      actorEmail: email,
+    });
+
     const createdSnap = await getDoc(ref);
     return createdSnap.exists()
       ? mapAccessRequest(createdSnap.id, createdSnap.data() as Record<string, unknown>)
@@ -1345,6 +1938,22 @@ export async function updateMySalesAccessRequest(
         updatedAt: serverTimestamp(),
       });
     }
+    void recordAutoBackup({
+      scope: 'learner',
+      collectionName: 'accessRequests',
+      documentId: email,
+      action: 'update',
+      summary: `${resubmit ? 'Resubmitted' : 'Updated'} Sales BDM access request — ${email}`,
+      payload: {
+        uid: user.uid,
+        email,
+        displayName: safeName,
+        note: safeNote,
+        resubmitted: resubmit,
+      },
+      actorUid: user.uid,
+      actorEmail: email,
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1486,6 +2095,22 @@ export async function approveSalesAccessRequest(
       reviewNote: safeReviewNote,
       updatedAt: serverTimestamp(),
     });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'accessRequests',
+      documentId: email,
+      action: 'update',
+      summary: `Approved Sales Team (BDM) access request for ${email}`,
+      payload: {
+        email,
+        displayName: reqRecord.displayName,
+        status: 'approved',
+        reviewedBy: adminUid,
+        reviewNote: safeReviewNote,
+        salesAccessGranted: true,
+      },
+      actorUid: adminUid,
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `accessRequests/${email}`);
   }
@@ -1506,6 +2131,20 @@ export async function rejectSalesAccessRequest(
       reviewedAt: serverTimestamp(),
       reviewNote: safeReviewNote,
       updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'accessRequests',
+      documentId: email,
+      action: 'update',
+      summary: `Declined Sales Team (BDM) access request for ${email}`,
+      payload: {
+        email,
+        status: 'rejected',
+        reviewedBy: adminUid,
+        reviewNote: safeReviewNote,
+      },
+      actorUid: adminUid,
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `accessRequests/${email}`);
@@ -1613,4 +2252,645 @@ export function subscribeLoginLogs(
       handleFirestoreError(error, OperationType.LIST, 'loginLogs');
     },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Sales Team Independent Contractor Agreements & Cross-Project CRM Gate
+// ---------------------------------------------------------------------------
+
+function generateContractRefNo(): string {
+  const year = new Date().getFullYear();
+  const suffix = Math.random().toString(36).slice(2, 8).toUpperCase();
+  return `RACF-SA-${year}-${suffix}`;
+}
+
+function mapSalesContract(id: string, data: Record<string, unknown>): SalesContractRecord {
+  const rawStatus = String(data.status ?? 'invited');
+  const status: SalesContractStatus =
+    rawStatus === 'submitted' || rawStatus === 'approved' || rawStatus === 'changes_requested'
+      ? rawStatus
+      : 'invited';
+  const countryType: ContractCountryType =
+    data.countryType === 'international' ? 'international' : 'india';
+
+  return {
+    email: normalizeEmail(String(data.email ?? id)),
+    uid: String(data.uid ?? ''),
+    status,
+    contractRefNo: String(data.contractRefNo ?? ''),
+    invitedBy: normalizeEmail(String(data.invitedBy ?? '')),
+    invitedNote: String(data.invitedNote ?? ''),
+    trainingDeadline: String(data.trainingDeadline ?? ''),
+    fullName: String(data.fullName ?? ''),
+    phone: String(data.phone ?? ''),
+    countryType,
+    countryName: String(data.countryName ?? (countryType === 'india' ? 'India' : '')),
+    address: String(data.address ?? ''),
+    paymentMethod: String(data.paymentMethod ?? ''),
+    gbpBusinessName: String(data.gbpBusinessName ?? ''),
+    profilePhotoDataUrl: String(data.profilePhotoDataUrl ?? ''),
+    acceptedClauses: Array.isArray(data.acceptedClauses)
+      ? data.acceptedClauses.map((c) => String(c)).filter(Boolean)
+      : [],
+    signatureDataUrl: String(data.signatureDataUrl ?? ''),
+    submittedAt: (data.submittedAt as SalesContractRecord['submittedAt']) ?? null,
+    reviewedBy: normalizeEmail(String(data.reviewedBy ?? '')),
+    reviewedAt: (data.reviewedAt as SalesContractRecord['reviewedAt']) ?? null,
+    reviewNote: String(data.reviewNote ?? ''),
+    createdAt: (data.createdAt as SalesContractRecord['createdAt']) ?? null,
+    updatedAt: (data.updatedAt as SalesContractRecord['updatedAt']) ?? null,
+  };
+}
+
+export async function syncCrmContractCheck(
+  rawEmail: string,
+  approved: boolean,
+  accessMode: CrmAccessMode,
+  contractRefNo = '',
+): Promise<void> {
+  const email = normalizeEmail(rawEmail);
+  if (!isValidEmail(email)) return;
+  const emailHash = await hashEmailSha256(email);
+  const path = `crmContractChecks/${emailHash}`;
+  try {
+    await setDoc(doc(db, 'crmContractChecks', emailHash), {
+      approved,
+      accessMode,
+      contractRefNo: contractRefNo.trim().slice(0, 64),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncAllCrmGateStatuses(
+  teamAccessList: TeamAccessRecord[],
+  adminsList: AdminUserRecord[],
+  contracts: SalesContractRecord[],
+): Promise<number> {
+  const synced = new Set<string>();
+
+  // 1. Bootstrap admins & listed admins -> admin_exempt
+  const allAdmins = new Set<string>([
+    ...BOOTSTRAP_ADMIN_EMAILS.map(normalizeEmail),
+    ...adminsList.map((a) => normalizeEmail(a.email)),
+  ]);
+  for (const email of allAdmins) {
+    await syncCrmContractCheck(email, true, 'admin_exempt', '');
+    synced.add(email);
+  }
+
+  // 2. Operations Team members -> operations_exempt (Sales Contract does NOT apply to Operations)
+  for (const member of teamAccessList) {
+    const email = normalizeEmail(member.email);
+    if (member.operationsAccess && !synced.has(email)) {
+      await syncCrmContractCheck(email, true, 'operations_exempt', '');
+      synced.add(email);
+    }
+  }
+
+  // 3. Sales Contracts -> sales_approved if approved, revoked otherwise (unless exempt above)
+  for (const contract of contracts) {
+    const email = normalizeEmail(contract.email);
+    if (synced.has(email)) continue;
+    if (contract.status === 'approved') {
+      await syncCrmContractCheck(email, true, 'sales_approved', contract.contractRefNo);
+    } else {
+      await syncCrmContractCheck(email, false, 'revoked', '');
+    }
+    synced.add(email);
+  }
+
+  return synced.size;
+}
+
+export async function shareSalesContracts(
+  rawEmails: string[],
+  adminEmail: string,
+  adminUid: string,
+  options: {
+    invitedNote?: string;
+    trainingDeadline?: string;
+    alsoGrantSalesAccess?: boolean;
+  } = {},
+): Promise<{ sent: string[]; updated: string[]; skippedAlreadySigned: string[]; invalid: string[] }> {
+  const sent: string[] = [];
+  const updated: string[] = [];
+  const skippedAlreadySigned: string[] = [];
+  const invalid: string[] = [];
+
+  const safeAdminEmail = normalizeEmail(adminEmail);
+  const safeNote = (options.invitedNote ?? '').trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_NOTE_MAX);
+  const safeDeadline = (options.trainingDeadline ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CONTRACT_DEADLINE_MAX);
+
+  const seen = new Set<string>();
+  for (const raw of rawEmails) {
+    const email = normalizeEmail(raw);
+    if (!email || seen.has(email)) continue;
+    seen.add(email);
+    if (!isValidEmail(email)) {
+      invalid.push(raw.trim());
+      continue;
+    }
+
+    const path = `salesContracts/${email}`;
+    const ref = doc(db, 'salesContracts', email);
+    try {
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const current = snap.data();
+        if (current.status === 'approved' || current.status === 'submitted') {
+          skippedAlreadySigned.push(email);
+        } else {
+          const nextNote = safeNote || String(current.invitedNote ?? '');
+          const nextDeadline = safeDeadline || String(current.trainingDeadline ?? '');
+          await updateDoc(ref, {
+            invitedNote: nextNote,
+            trainingDeadline: nextDeadline,
+            updatedAt: serverTimestamp(),
+          });
+          updated.push(email);
+          void recordAutoBackup({
+            scope: 'admin',
+            collectionName: 'salesContracts',
+            documentId: email,
+            action: 'update',
+            summary: `Updated Sales Contract invite for ${email}`,
+            payload: {
+              email,
+              contractRefNo: String(current.contractRefNo ?? ''),
+              status: String(current.status ?? 'invited'),
+              invitedNote: nextNote,
+              trainingDeadline: nextDeadline,
+              invitedBy: safeAdminEmail,
+            },
+            actorUid: adminUid,
+            actorEmail: safeAdminEmail,
+          });
+        }
+      } else {
+        const refNo = generateContractRefNo();
+        await setDoc(ref, {
+          email,
+          uid: '',
+          status: 'invited',
+          contractRefNo: refNo,
+          invitedBy: safeAdminEmail,
+          invitedNote: safeNote,
+          trainingDeadline: safeDeadline,
+          fullName: '',
+          phone: '',
+          countryType: 'india',
+          countryName: 'India',
+          address: '',
+          paymentMethod: '',
+          gbpBusinessName: '',
+          profilePhotoDataUrl: '',
+          acceptedClauses: [],
+          signatureDataUrl: '',
+          submittedAt: null,
+          reviewedBy: '',
+          reviewedAt: null,
+          reviewNote: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        sent.push(email);
+        void recordAutoBackup({
+          scope: 'admin',
+          collectionName: 'salesContracts',
+          documentId: email,
+          action: 'create',
+          summary: `Shared Sales Contract invite (${refNo}) to ${email}`,
+          payload: {
+            email,
+            contractRefNo: refNo,
+            status: 'invited',
+            invitedBy: safeAdminEmail,
+            invitedNote: safeNote,
+            trainingDeadline: safeDeadline,
+          },
+          actorUid: adminUid,
+          actorEmail: safeAdminEmail,
+        });
+      }
+
+      if (options.alsoGrantSalesAccess) {
+        await grantTeamAccessEmails([email], 'sales', adminUid);
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+
+  return { sent, updated, skippedAlreadySigned, invalid };
+}
+
+export async function submitSalesContract(
+  user: User,
+  input: SalesContractSubmissionInput,
+): Promise<void> {
+  if (!user.email) {
+    throw new Error('Verified Google account email is required to sign the contract.');
+  }
+  const email = normalizeEmail(user.email);
+  const path = `salesContracts/${email}`;
+  const ref = doc(db, 'salesContracts', email);
+
+  const safeFullName = input.fullName.trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+  const safePhone = input.phone.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_PHONE_MAX);
+  const safeCountryName = (
+    input.countryType === 'india' ? 'India' : input.countryName.trim()
+  ).slice(0, BLUEPRINT_LIMITS.CONTRACT_COUNTRY_MAX);
+  const safeAddress = input.address.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_ADDRESS_MAX);
+  const safePayment = input.paymentMethod.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX);
+  const safeGbp = input.gbpBusinessName.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_GBP_MAX);
+  const safeClauses = Array.from(new Set(input.acceptedClauses)).slice(0, 20);
+
+  try {
+    await updateDoc(ref, {
+      uid: user.uid,
+      status: 'submitted',
+      fullName: safeFullName,
+      phone: safePhone,
+      countryType: input.countryType,
+      countryName: safeCountryName,
+      address: safeAddress,
+      paymentMethod: safePayment,
+      gbpBusinessName: safeGbp,
+      profilePhotoDataUrl: input.profilePhotoDataUrl.slice(
+        0,
+        BLUEPRINT_LIMITS.CONTRACT_IMAGE_DATA_URL_MAX,
+      ),
+      acceptedClauses: safeClauses,
+      signatureDataUrl: input.signatureDataUrl.slice(
+        0,
+        BLUEPRINT_LIMITS.CONTRACT_IMAGE_DATA_URL_MAX,
+      ),
+      submittedAt: serverTimestamp(),
+      reviewedBy: '',
+      reviewedAt: null,
+      reviewNote: '',
+      updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'learner',
+      collectionName: 'salesContracts',
+      documentId: email,
+      action: 'update',
+      summary: `Signed & submitted Sales Contractor Agreement — ${safeFullName} (${safeCountryName})`,
+      payload: {
+        email,
+        uid: user.uid,
+        status: 'submitted',
+        fullName: safeFullName,
+        phone: safePhone,
+        countryType: input.countryType,
+        countryName: safeCountryName,
+        address: safeAddress,
+        paymentMethod: safePayment,
+        gbpBusinessName: safeGbp,
+        acceptedClauses: safeClauses,
+        hasProfilePhoto: input.profilePhotoDataUrl.length >= 30,
+        hasSignature: input.signatureDataUrl.length >= 30,
+        submittedAtIso: new Date().toISOString(),
+      },
+      actorUid: user.uid,
+      actorEmail: email,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function approveSalesContract(
+  contract: SalesContractRecord,
+  adminEmail: string,
+  reviewNote = '',
+): Promise<void> {
+  const email = normalizeEmail(contract.email);
+  const path = `salesContracts/${email}`;
+  const refNo = contract.contractRefNo || generateContractRefNo();
+  const safeNote = reviewNote.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_NOTE_MAX);
+
+  try {
+    await updateDoc(doc(db, 'salesContracts', email), {
+      status: 'approved',
+      contractRefNo: refNo,
+      reviewedBy: normalizeEmail(adminEmail),
+      reviewedAt: serverTimestamp(),
+      reviewNote: safeNote,
+      updatedAt: serverTimestamp(),
+    });
+    await syncCrmContractCheck(email, true, 'sales_approved', refNo);
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'salesContracts',
+      documentId: email,
+      action: 'update',
+      summary: `Approved Sales Contract (${refNo}) for ${contract.fullName || email}`,
+      payload: {
+        email,
+        contractRefNo: refNo,
+        status: 'approved',
+        fullName: contract.fullName,
+        phone: contract.phone,
+        countryType: contract.countryType,
+        countryName: contract.countryName,
+        address: contract.address,
+        paymentMethod: contract.paymentMethod,
+        gbpBusinessName: contract.gbpBusinessName,
+        acceptedClauses: contract.acceptedClauses,
+        reviewedBy: normalizeEmail(adminEmail),
+        reviewNote: safeNote,
+        approvedAtIso: new Date().toISOString(),
+      },
+      actorEmail: adminEmail,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function requestSalesContractChanges(
+  rawEmail: string,
+  adminEmail: string,
+  reviewNote: string,
+  isExemptFromSalesGate = false,
+): Promise<void> {
+  const email = normalizeEmail(rawEmail);
+  const path = `salesContracts/${email}`;
+  const safeNote = reviewNote.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_NOTE_MAX);
+
+  try {
+    await updateDoc(doc(db, 'salesContracts', email), {
+      status: 'changes_requested',
+      reviewedBy: normalizeEmail(adminEmail),
+      reviewedAt: serverTimestamp(),
+      reviewNote: safeNote,
+      updatedAt: serverTimestamp(),
+    });
+    if (!isExemptFromSalesGate) {
+      await syncCrmContractCheck(email, false, 'revoked', '');
+    }
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'salesContracts',
+      documentId: email,
+      action: 'update',
+      summary: `Requested Sales Contract revisions from ${email}`,
+      payload: {
+        email,
+        status: 'changes_requested',
+        reviewedBy: normalizeEmail(adminEmail),
+        reviewNote: safeNote,
+      },
+      actorEmail: adminEmail,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteSalesContract(
+  rawEmail: string,
+  isExemptFromSalesGate = false,
+): Promise<void> {
+  const email = normalizeEmail(rawEmail);
+  const path = `salesContracts/${email}`;
+  const ref = doc(db, 'salesContracts', email);
+  try {
+    let existingPayload: Record<string, unknown> = { email };
+    try {
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        existingPayload = { email, ...(snap.data() as Record<string, unknown>) };
+      }
+    } catch {
+      // Proceed even if pre-read fails
+    }
+    await deleteDoc(ref);
+    if (!isExemptFromSalesGate) {
+      await syncCrmContractCheck(email, false, 'revoked', '');
+    }
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'salesContracts',
+      documentId: email,
+      action: 'delete',
+      summary: `Deleted Sales Contract record for ${email} (metadata archived)`,
+      payload: existingPayload,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeAllSalesContracts(
+  onData: (contracts: SalesContractRecord[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'salesContracts'));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) =>
+        mapSalesContract(d.id, d.data() as Record<string, unknown>),
+      );
+      const rank = (s: SalesContractStatus) =>
+        s === 'submitted' ? 0 : s === 'changes_requested' ? 1 : s === 'invited' ? 2 : 3;
+      list.sort((a, b) => {
+        const diff = rank(a.status) - rank(b.status);
+        if (diff !== 0) return diff;
+        const aMs = a.updatedAt ? a.updatedAt.toMillis() : 0;
+        const bMs = b.updatedAt ? b.updatedAt.toMillis() : 0;
+        return bMs - aMs;
+      });
+      onData(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'salesContracts');
+    },
+  );
+}
+
+export function subscribeMySalesContract(
+  userEmail: string,
+  onData: (contract: SalesContractRecord | null) => void,
+): Unsubscribe {
+  const email = normalizeEmail(userEmail);
+  if (!email) {
+    onData(null);
+    return () => {};
+  }
+  const ref = doc(db, 'salesContracts', email);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(mapSalesContract(snap.id, snap.data() as Record<string, unknown>));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, `salesContracts/${email}`);
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Change-Triggered Cloud Backups & Recovery
+// ---------------------------------------------------------------------------
+
+export function subscribeBackupSnapshots(
+  onData: (snapshots: BackupSnapshotRecord[]) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'backupSnapshots'),
+    orderBy('createdAt', 'desc'),
+    limit(200),
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: BackupSnapshotRecord[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const scope: BackupScope = data.scope === 'learner' ? 'learner' : 'admin';
+        const rawAction = String(data.action ?? 'update');
+        const action: BackupAction =
+          rawAction === 'create' || rawAction === 'delete' ? rawAction : 'update';
+        const rawCol = String(data.collectionName ?? 'users');
+        const collectionName: BackupCollectionName =
+          rawCol === 'videos' ||
+          rawCol === 'teamAccess' ||
+          rawCol === 'admins' ||
+          rawCol === 'progress' ||
+          rawCol === 'accessRequests' ||
+          rawCol === 'salesContracts'
+            ? rawCol
+            : 'users';
+        return {
+          id: d.id,
+          scope,
+          collectionName,
+          documentId: String(data.documentId ?? ''),
+          action,
+          actorUid: String(data.actorUid ?? ''),
+          actorEmail: normalizeEmail(String(data.actorEmail ?? '')),
+          summary: String(data.summary ?? ''),
+          payloadJson: String(data.payloadJson ?? '{}'),
+          createdAt: data.createdAt ?? null,
+        };
+      });
+      onData(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'backupSnapshots');
+    },
+  );
+}
+
+export async function restoreVideoFromBackup(
+  snapshot: BackupSnapshotRecord,
+  adminUid: string,
+): Promise<string> {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(snapshot.payloadJson) as Record<string, unknown>;
+  } catch {
+    throw new Error('This backup snapshot payload could not be parsed.');
+  }
+  const title = String(parsed.title ?? '').trim();
+  const driveUrl = String(parsed.driveUrl ?? '').trim();
+  const driveFileId = String(parsed.driveFileId ?? '').trim();
+  if (!title || !driveUrl || !driveFileId) {
+    throw new Error(
+      'This snapshot only contains partial metadata (e.g. an order change) and cannot be restored as a full video.',
+    );
+  }
+  const rawAudiences = Array.isArray(parsed.audiences)
+    ? parsed.audiences.filter(
+        (a): a is TrackSegment => a === 'operations' || a === 'sales' || a === 'custom',
+      )
+    : deriveAudiencesFromLegacy((parsed.segment as Segment) ?? 'operations');
+  const rawCustomEmails = Array.isArray(parsed.customEmails)
+    ? parsed.customEmails.map((e) => String(e))
+    : [];
+  const rawTrackOrders =
+    parsed.trackOrders && typeof parsed.trackOrders === 'object'
+      ? (parsed.trackOrders as TrackOrdersMap)
+      : { operations: Number(parsed.orderIndex ?? 1) || 1 };
+  const rawStage: OnboardingStage =
+    parsed.onboardingStage === 'post_onboarding' ? 'post_onboarding' : 'pre_onboarding';
+  const rawPdfs: PdfResource[] = Array.isArray(parsed.pdfResources)
+    ? parsed.pdfResources
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+        .map((p) => ({ title: String(p.title ?? ''), url: String(p.url ?? '') }))
+    : [];
+  const rawTrigger = String(parsed.completionPopupTrigger ?? 'after_quiz_pass');
+  const completionPopupTrigger: CompletionPopupTrigger =
+    rawTrigger === 'after_video_watch' || rawTrigger === 'both' ? rawTrigger : 'after_quiz_pass';
+  const rawQuestions: QuizQuestion[] = Array.isArray(parsed.questions)
+    ? (parsed.questions as QuizQuestion[])
+    : [];
+
+  return createTrainingVideo(
+    {
+      title: `${title} (Restored)`.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+      description: String(parsed.description ?? ''),
+      driveUrl,
+      driveFileId,
+      audiences: rawAudiences.length > 0 ? rawAudiences : ['operations'],
+      trackOrders: rawTrackOrders,
+      onboardingStage: rawStage,
+      customEmails: rawCustomEmails,
+      pdfResources: rawPdfs,
+      completionPopupTitle: String(parsed.completionPopupTitle ?? ''),
+      completionPopupText: String(parsed.completionPopupText ?? ''),
+      completionPopupTrigger,
+      passingScore: Number(parsed.passingScore ?? 70) || 70,
+      questions: rawQuestions,
+    },
+    adminUid,
+  );
+}
+
+export async function restoreTeamAccessFromBackup(
+  snapshot: BackupSnapshotRecord,
+  adminUid: string,
+): Promise<string> {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(snapshot.payloadJson) as Record<string, unknown>;
+  } catch {
+    throw new Error('This backup snapshot payload could not be parsed.');
+  }
+  const source =
+    parsed.previous && typeof parsed.previous === 'object'
+      ? (parsed.previous as Record<string, unknown>)
+      : parsed;
+  const email = normalizeEmail(String(source.email ?? parsed.email ?? snapshot.documentId ?? ''));
+  if (!isValidEmail(email)) {
+    throw new Error('No valid email address found in this team access backup.');
+  }
+  const restoredTeams: TrackSegment[] = [];
+  if (source.operationsAccess === true) {
+    await grantTeamAccessEmails([email], 'operations', adminUid);
+    restoredTeams.push('operations');
+  }
+  if (source.salesAccess === true) {
+    await grantTeamAccessEmails([email], 'sales', adminUid);
+    restoredTeams.push('sales');
+  }
+  if (source.customAccess === true) {
+    await grantTeamAccessEmails([email], 'custom', adminUid);
+    restoredTeams.push('custom');
+  }
+  if (restoredTeams.length === 0) {
+    throw new Error('This snapshot had no active team windows to restore.');
+  }
+  return `${email} (${restoredTeams.join(', ')})`;
 }
