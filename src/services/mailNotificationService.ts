@@ -138,15 +138,13 @@ export async function sendTraineeApprovalWelcomeEmail(
 
 export async function sendPortalInvitationEmail(params: {
   toEmail: string;
-  customNote?: string;
 }): Promise<TrainingNotificationResult> {
   const built = buildPortalInvitationEmail({
     recipientEmail: params.toEmail,
-    customNote: params.customNote,
   });
   return sendTrainingNotification({
     to_email: params.toEmail,
-    to_name: params.toEmail.split('@')[0] || 'Trainee',
+    to_name: params.toEmail.split('@')[0] || 'Candidate',
     subject: built.subject,
     html_body: built.html,
   });
@@ -169,6 +167,7 @@ export type LearnerLifecycleEmailPayload =
       learnerName: string;
       certificateId: string;
       issueDate: string;
+      roleTitle?: string;
       videoTitle?: string;
       dedupeKey?: string;
     }
@@ -177,6 +176,7 @@ export type LearnerLifecycleEmailPayload =
       learnerName: string;
       certificateId: string;
       issueDate: string;
+      roleTitle?: string;
       courseTitle?: string;
       videoTitle?: string;
       dedupeKey?: string;

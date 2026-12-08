@@ -403,9 +403,8 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     text: string;
   } | null>(null);
 
-  // Portal email invitation state
+  // Portal email invitation state (fully automated BDM commission invite — no manual note required)
   const [inviteEmailsInput, setInviteEmailsInput] = useState('');
-  const [inviteNote, setInviteNote] = useState('');
   const [sendingInvites, setSendingInvites] = useState(false);
   const [inviteFeedback, setInviteFeedback] = useState<{
     type: 'success' | 'error';
@@ -628,11 +627,20 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     setSendingInvites(true);
     setInviteFeedback(null);
     try {
+      const existingSalesSet = new Set(salesMembers.map((m) => normalizeEmail(m.email)));
+      const { added: preApprovedEmails } = await grantTeamAccessEmails(
+        validEmails,
+        'sales',
+        adminUid,
+      );
+      const newlyPreApproved = preApprovedEmails.filter(
+        (email) => !existingSalesSet.has(normalizeEmail(email)),
+      );
+
       const results = await Promise.all(
         validEmails.map((email) =>
           sendPortalInvitationEmail({
             toEmail: email,
-            customNote: inviteNote.trim(),
           }),
         ),
       );
@@ -646,30 +654,53 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         }
       }
 
-      if (sentCount > 0) {
+      if (sentCount > 0 || preApprovedEmails.length > 0) {
         setInviteEmailsInput('');
-        setInviteNote('');
       }
 
       const invalidSuffix =
         invalidEmails.length > 0 ? ` Skipped invalid: ${invalidEmails.join(', ')}.` : '';
+      const preApproveSummary =
+        newlyPreApproved.length > 0
+          ? ` Pre-approved ${newlyPreApproved.length} candidate(s) in the Sales Training Window.`
+          : ' Sales Training Window access confirmed for all recipients.';
 
       if (sentCount === validEmails.length) {
         setInviteFeedback({
           type: 'success',
-          text: `Sent branded RAC Forge Training Portal invitation from admin@racforge.com to ${sentCount} recipient(s).${invalidSuffix}`,
+          text: `Sent branded RAC Forge Training Portal invitation from admin@racforge.com to ${sentCount} recipient(s).${preApproveSummary}${invalidSuffix}`,
         });
       } else if (sentCount > 0) {
         setInviteFeedback({
           type: 'success',
-          text: `Sent invitation to ${sentCount}/${validEmails.length} recipient(s) (${firstError}).${invalidSuffix}`,
+          text: `Sent invitation to ${sentCount}/${validEmails.length} recipient(s) (${firstError}).${preApproveSummary}${invalidSuffix}`,
         });
       } else {
         setInviteFeedback({
           type: 'error',
-          text: `Could not send invitation email: ${firstError || 'Mail relay unavailable.'}`,
+          text: `Could not send invitation email (${firstError || 'Mail relay unavailable'}).${preApproveSummary}${invalidSuffix}`,
         });
       }
+
+      if (newlyPreApproved.length > 0 && salesVideos.length > 0) {
+        setDriveShareQueue({
+          title: 'Share Sales Training Videos on Google Drive',
+          subtitle: `Grant Google Drive Viewer access on ${salesVideos.length} Sales training video(s) to the ${newlyPreApproved.length} newly invited & pre-approved BDM candidate(s).`,
+          videos: salesVideos.map((v) => ({
+            id: v.id,
+            title: v.title,
+            driveFileId: v.driveFileId,
+          })),
+          emails: newlyPreApproved,
+          needsPickerNotice: false,
+          errorText: null,
+        });
+      }
+    } catch (err) {
+      setInviteFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to invite or pre-approve candidates.',
+      });
     } finally {
       setSendingInvites(false);
     }
@@ -688,19 +719,20 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         </p>
       </div>
 
-      {/* Invite Candidates via Branded Portal Invitation Email */}
+      {/* Automated Independent BDM Portal Invitation */}
       <section className="bg-white border border-slate-200 rounded-xl p-6">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 mb-5 border-b border-slate-100">
           <div>
             <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
               <Mail className="w-4 h-4 text-[#1F6E82]" />
-              <span>Invite Learners to Training Portal</span>
+              <span>Automated Independent BDM Training Invitation</span>
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Drop one or more email addresses below to send an official RAC Forge Training Academy
-              invitation from <span className="font-mono text-slate-700">admin@racforge.com</span>{' '}
-              with the portal link (https://training.racforge.com) so they can sign up, submit their
-              details, and appear in your approval queue below.
+              Enter candidate email address(es) below — no manual message needed. The portal
+              automatically emails an official invitation from{' '}
+              <span className="font-mono text-slate-700">admin@racforge.com</span> thanking them
+              for applying as an Independent Business Development Manager (BDM), confirming it is a
+              100% commission-based role, and inviting ready candidates to join the training module.
             </p>
           </div>
           <span className="font-mono text-xs text-slate-500 whitespace-nowrap shrink-0">
@@ -709,33 +741,25 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         </div>
 
         <form onSubmit={(e) => void handleSendPortalInvites(e)} className="space-y-3.5">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            <div className="lg:col-span-7">
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Recipient Email Address(es) — single, comma, or newline separated *
-              </label>
-              <textarea
-                rows={2}
-                value={inviteEmailsInput}
-                onChange={(e) => setInviteEmailsInput(e.target.value)}
-                placeholder="e.g. candidate1@gmail.com, candidate2@gmail.com"
-                className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white transition-colors"
-              />
-            </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Candidate Email Address(es) — single, comma, or newline separated *
+            </label>
+            <textarea
+              rows={2}
+              value={inviteEmailsInput}
+              onChange={(e) => setInviteEmailsInput(e.target.value)}
+              placeholder="e.g. candidate1@gmail.com, candidate2@gmail.com"
+              className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white transition-colors"
+            />
+          </div>
 
-            <div className="lg:col-span-5">
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Optional Note Included in Email
-              </label>
-              <textarea
-                rows={2}
-                maxLength={400}
-                value={inviteNote}
-                onChange={(e) => setInviteNote(e.target.value)}
-                placeholder="e.g. Welcome to RAC Forge — please sign up today to start Preliminary Training."
-                className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white transition-colors"
-              />
-            </div>
+          <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+            <span className="font-semibold text-slate-800">Automated Email Copy:</span>{' '}
+            &ldquo;Thank you for applying for the Independent Business Development Manager (BDM)
+            role at RAC Forge Pvt. Ltd. Please note this is a 100% commission-based position where
+            earnings are generated strictly from closed sales. If you are ready to work in this
+            setting, join our training module at https://training.racforge.com.&rdquo;
           </div>
 
           {inviteFeedback && (
@@ -752,7 +776,8 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs text-slate-500">
-              Recipients receive a branded invitation directing them to sign up and request approval.
+              Invited emails are automatically pre-approved in the Sales Training Window — no manual
+              signup approval needed.
             </span>
             <button
               type="submit"
@@ -760,7 +785,9 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>{sendingInvites ? 'Sending Invitations...' : 'Send Portal Invitation'}</span>
+              <span>
+                {sendingInvites ? 'Sending Invitations...' : 'Send Automated BDM Invitation'}
+              </span>
             </button>
           </div>
         </form>

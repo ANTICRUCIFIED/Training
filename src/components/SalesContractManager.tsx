@@ -53,6 +53,13 @@ import {
   buildCrmIntegrationPrompt,
   getContractClausesForCountry,
 } from '../utils/contractTerms';
+import {
+  ATUL_SIGNATURE_PATH,
+  AUTHORIZED_SIGNATORY_NAME,
+  AUTHORIZED_SIGNATORY_TITLE,
+  COMPANY_LEGAL_NAME,
+  RAC_FORGE_STAMP_PATH,
+} from '../utils/officialAssets';
 
 interface SalesContractManagerProps {
   contracts: SalesContractRecord[];
@@ -267,10 +274,12 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
           c.email,
           c.fullName,
           c.phone,
+          c.nationalIdNumber,
           c.contractRefNo,
           c.countryName,
           prof?.legalName ?? '',
           prof?.phone ?? '',
+          prof?.nationalIdNumber ?? '',
           prof?.country ?? '',
           prof?.contactEmail ?? '',
         ]
@@ -1120,6 +1129,12 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
                     </p>
                   </div>
                   <div>
+                    <p className="text-slate-500">National ID Number</p>
+                    <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                      {reviewContract.nationalIdNumber || '—'}
+                    </p>
+                  </div>
+                  <div>
                     <p className="text-slate-500">Country &amp; Regime</p>
                     <p className="font-semibold text-slate-900 mt-0.5">
                       {reviewContract.countryName} (
@@ -1127,7 +1142,7 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
                     </p>
                   </div>
                   <div className="sm:col-span-2">
-                    <p className="text-slate-500">Address</p>
+                    <p className="text-slate-500">Complete Address (As Per National ID Proof)</p>
                     <p className="font-medium text-slate-900 mt-0.5">{reviewContract.address}</p>
                   </div>
                   <div>
@@ -1198,23 +1213,51 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
                 </div>
               </div>
 
-              {/* Signature Image */}
-              <div>
-                <h3 className="text-xs font-semibold text-slate-900 mb-2">
-                  Contractor Uploaded Signature Image
-                </h3>
-                {reviewContract.signatureDataUrl ? (
-                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg inline-block">
+              {/* Signatures & Company Seal */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900 mb-2">
+                    Contractor Uploaded Signature Image
+                  </h3>
+                  {reviewContract.signatureDataUrl ? (
+                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg inline-block">
+                      <img
+                        src={reviewContract.signatureDataUrl}
+                        alt="Uploaded signature"
+                        referrerPolicy="no-referrer"
+                        className="max-h-24 object-contain bg-white border border-slate-200 rounded p-2"
+                      />
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500">No signature uploaded yet.</p>
+                  )}
+                </div>
+
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900 mb-2">
+                    Authorized Signatory &amp; Official Seal ({COMPANY_LEGAL_NAME})
+                  </h3>
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-3">
+                    <div>
+                      <img
+                        src={ATUL_SIGNATURE_PATH}
+                        alt={`${AUTHORIZED_SIGNATORY_NAME} signature`}
+                        className="h-12 object-contain"
+                      />
+                      <p className="text-xs font-semibold text-slate-900 mt-1">
+                        {AUTHORIZED_SIGNATORY_NAME}
+                      </p>
+                      <p className="text-[11px] text-slate-600">
+                        {AUTHORIZED_SIGNATORY_TITLE} · {COMPANY_LEGAL_NAME}
+                      </p>
+                    </div>
                     <img
-                      src={reviewContract.signatureDataUrl}
-                      alt="Uploaded signature"
-                      referrerPolicy="no-referrer"
-                      className="max-h-24 object-contain bg-white border border-slate-200 rounded p-2"
+                      src={RAC_FORGE_STAMP_PATH}
+                      alt="Officially Verified RAC Forge Private Limited seal"
+                      className="w-16 h-16 object-contain mix-blend-multiply shrink-0"
                     />
                   </div>
-                ) : (
-                  <p className="text-xs text-slate-500">No signature uploaded yet.</p>
-                )}
+                </div>
               </div>
 
               {/* Admin Remark Input */}
@@ -1369,8 +1412,9 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
             <div className="px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-500">
                 Includes RAC Forge logo letterhead, clickable www.racforge.com &amp;
-                training.racforge.com links, profile photo, all 10 clauses, signature, and admin
-                approval block.
+                training.racforge.com links, National ID details, profile photo, all 10 clauses,
+                contractor signature, and Atul Sharma Sankhyayan signature with Official Verified
+                RAC Forge Private Limited seal.
               </p>
               <div className="flex items-center gap-2 shrink-0">
                 <button

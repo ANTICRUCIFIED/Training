@@ -55,6 +55,7 @@ import {
   subscribeMyAccessRequest,
   subscribeMySalesContract,
   subscribeMyTeamAccess,
+  subscribeProctoringLogs,
   subscribeTeamAccessList,
   subscribeTrainingVideos,
   subscribeUserProgress,
@@ -69,6 +70,7 @@ import type {
   BackupSnapshotRecord,
   EngagementEvent,
   LoginLogRecord,
+  ProctoringLogRecord,
   SalesContractRecord,
   TeamAccessRecord,
   TrainingVideo,
@@ -190,6 +192,7 @@ function TrainingWorkspace() {
     useState<boolean>(false);
   const [allUserProfiles, setAllUserProfiles] = useState<UserProfileRecord[]>([]);
   const [backupSnapshots, setBackupSnapshots] = useState<BackupSnapshotRecord[]>([]);
+  const [proctoringLogs, setProctoringLogs] = useState<ProctoringLogRecord[]>([]);
 
   // Optional live local disk mirror (auto-updates automatically whenever any Firestore data changes)
   const localBackupHandleRef = useRef<LocalFileHandle | null>(null);
@@ -321,6 +324,7 @@ function TrainingWorkspace() {
         setHasCompletedOnboardingProfile(false);
         setAllUserProfiles([]);
         setBackupSnapshots([]);
+        setProctoringLogs([]);
         localBackupHandleRef.current = null;
         setLocalBackupFileName(null);
         setLastLocalSyncAt(null);
@@ -402,6 +406,7 @@ function TrainingWorkspace() {
     let unsubAllContracts = () => {};
     let unsubUserProfiles = () => {};
     let unsubBackups = () => {};
+    let unsubProctoringLogs = () => {};
 
     if (!access.isAdmin && user.email) {
       unsubMyTeamAccess = subscribeMyTeamAccess(user.email, setMyTeamAccess);
@@ -422,6 +427,7 @@ function TrainingWorkspace() {
       unsubAllContracts = subscribeAllSalesContracts(setAllSalesContracts);
       unsubUserProfiles = subscribeAllUserProfiles(setAllUserProfiles);
       unsubBackups = subscribeBackupSnapshots(setBackupSnapshots);
+      unsubProctoringLogs = subscribeProctoringLogs(setProctoringLogs);
     }
 
     return () => {
@@ -439,6 +445,7 @@ function TrainingWorkspace() {
       unsubAllContracts();
       unsubUserProfiles();
       unsubBackups();
+      unsubProctoringLogs();
     };
   }, [user, access, hasAcceptedLegalInDb]);
 
@@ -1588,6 +1595,7 @@ function TrainingWorkspace() {
               allProgress={allProgress}
               engagementEvents={engagementEvents}
               loginLogs={loginLogs}
+              proctoringLogs={proctoringLogs}
               teamAccessList={teamAccessList}
               userProfiles={allUserProfiles}
               accessRequests={accessRequests}

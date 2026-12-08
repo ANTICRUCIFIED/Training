@@ -30,3 +30,9 @@
     scroll-behavior: auto !important;
   }
 }
+
+@media print {
+  .racforge-no-print {
+    display: none !important;
+  }
+}

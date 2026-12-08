@@ -10,6 +10,7 @@ import {
   Filter,
   LogIn,
   Search,
+  ShieldAlert,
   UserCheck,
   Users,
   X,
@@ -26,6 +27,8 @@ import type {
   LoginLogRecord,
   LoginStatus,
   OnboardingStage,
+  ProctoringCameraStatus,
+  ProctoringLogRecord,
   SalesContractRecord,
   TeamAccessRecord,
   TrainingVideo,
@@ -51,6 +54,7 @@ interface AnalyticsDashboardProps {
   allProgress: UserVideoProgress[];
   engagementEvents: EngagementEvent[];
   loginLogs: LoginLogRecord[];
+  proctoringLogs?: ProctoringLogRecord[];
   teamAccessList: TeamAccessRecord[];
   userProfiles?: UserProfileRecord[];
   accessRequests?: AccessRequestRecord[];
@@ -59,11 +63,12 @@ interface AnalyticsDashboardProps {
 
 type AudienceFilter = 'all' | 'operations' | 'sales' | 'custom';
 type AnalyticsViewTab = 'users' | 'videos' | 'logs';
-type UserModalTab = 'status' | 'learning_logs' | 'login_logs';
+type UserModalTab = 'status' | 'learning_logs' | 'integrity_logs' | 'login_logs';
 type ActivityLogFilter =
   | 'all'
   | 'logins'
   | 'learning'
+  | 'integrity'
   | 'video_open'
   | 'watch_heartbeat'
   | 'quiz_submit'
@@ -156,6 +161,8 @@ interface LearnerReport {
   lastLoginMs: number;
   userLoginLogs: LoginLogRecord[];
   userLearningLogs: EngagementEvent[];
+  userProctoringLogs: ProctoringLogRecord[];
+  integrityAlertCount: number;
 }
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -227,6 +234,44 @@ function formatLearningEventLabel(evt: EngagementEvent): string {
     case 'quiz_submit':
       return `Failed Quiz Attempt (${evt.score}%)`;
   }
+}
+
+function formatCameraStatusLabel(status: ProctoringCameraStatus): string {
+  switch (status) {
+    case 'active':
+      return 'Camera Active';
+    case 'denied':
+      return 'Camera Denied';
+    case 'unavailable':
+      return 'No Camera';
+    case 'revoked':
+      return 'Camera Stopped';
+    case 'not_started':
+      return 'Not Started';
+  }
+}
+
+function isProctoringViolationEvent(log: ProctoringLogRecord): boolean {
+  return log.eventType !== 'camera_granted';
+}
+
+function getProctoringTone(
+  log: ProctoringLogRecord,
+): 'emerald' | 'amber' | 'rose' | 'teal' | 'slate' {
+  if (log.eventType === 'camera_granted') return 'emerald';
+  if (
+    log.eventType === 'tab_switch' ||
+    log.eventType === 'window_blur' ||
+    log.eventType === 'screenshot_shortcut' ||
+    log.eventType === 'print_attempt' ||
+    log.eventType === 'devtools_shortcut' ||
+    log.eventType === 'camera_denied' ||
+    log.eventType === 'camera_revoked' ||
+    log.eventType === 'camera_occluded'
+  ) {
+    return 'rose';
+  }
+  return 'amber';
 }
 
 function stageLabel(stage: LearnerStageStatus): string {
@@ -321,6 +366,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
   allProgress,
   engagementEvents,
   loginLogs,
+  proctoringLogs = [],
   teamAccessList,
   userProfiles = [],
   accessRequests = [],
@@ -442,6 +488,18 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
     return map;
   }, [engagementEvents]);
 
+  const proctoringLogsByEmail = useMemo(() => {
+    const map = new Map<string, ProctoringLogRecord[]>();
+    proctoringLogs.forEach((log) => {
+      const email = normalizeEmail(log.userEmail);
+      if (!email) return;
+      const list = map.get(email) ?? [];
+      list.push(log);
+      map.set(email, list);
+    });
+    return map;
+  }, [proctoringLogs]);
+
   // Build master roster of all learners from teamAccessList, custom_list videos, progress, and login logs
   const allLearnerReports = useMemo<LearnerReport[]>(() => {
     const roster = new Map<
@@ -524,6 +582,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
 
       const userLoginLogs = loginLogsByEmail.get(member.email) ?? [];
       const userLearningLogs = learningLogsByEmail.get(member.email) ?? [];
+      const userProctoringLogs = proctoringLogsByEmail.get(member.email) ?? [];
+      const integrityAlertCount = userProctoringLogs.filter(isProctoringViolationEvent).length;
       const memberProgressMap: Record<string, UserVideoProgress | undefined> = {};
       memberVideos.forEach((v) => {
         memberProgressMap[v.id] = progressByEmailAndVideo.get(`${member.email}::${v.id}`);
@@ -754,6 +814,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         lastLoginMs,
         userLoginLogs,
         userLearningLogs,
+        userProctoringLogs,
+        integrityAlertCount,
       });
     });
 
@@ -772,6 +834,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
     progressByEmailAndVideo,
     loginLogsByEmail,
     learningLogsByEmail,
+    proctoringLogsByEmail,
     teamAccessByEmail,
     accessRequestByEmail,
     userProfileByEmail,
@@ -819,7 +882,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
     });
   }, [audienceLearners, defaulterFilter, learnerSearch]);
 
-  // Unified chronological Login + Learning Activity stream for the Activity Logs tab
+  // Unified chronological Login + Learning + Proctoring/Integrity Activity stream for the Activity Logs tab
   const unifiedLogs = useMemo(() => {
     type UnifiedEntry =
       | {
@@ -836,6 +899,16 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           id: string;
           kind: 'learning';
           eventType: EngagementEvent['eventType'];
+          timestampMs: number;
+          email: string;
+          name: string;
+          title: string;
+          detail: string;
+          statusTone: 'emerald' | 'amber' | 'rose' | 'teal' | 'slate';
+        }
+      | {
+          id: string;
+          kind: 'integrity';
           timestampMs: number;
           email: string;
           name: string;
@@ -888,11 +961,28 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       });
     });
 
+    proctoringLogs.forEach((log) => {
+      const email = normalizeEmail(log.userEmail);
+      entries.push({
+        id: `proc_${log.id}`,
+        kind: 'integrity',
+        timestampMs: log.createdAt ? log.createdAt.toMillis() : 0,
+        email,
+        name: log.userName || learnerNameByEmail.get(email) || email,
+        title: log.eventLabel,
+        detail: `${log.videoTitle} · ${log.stage === 'quiz' ? 'Quiz' : 'Video'} · ${formatCameraStatusLabel(
+          log.cameraStatus,
+        )}${log.details ? ` — ${log.details}` : ''}`,
+        statusTone: getProctoringTone(log),
+      });
+    });
+
     const q = logSearch.trim().toLowerCase();
     return entries
       .filter((entry) => {
         if (logFilter === 'logins' && entry.kind !== 'login') return false;
         if (logFilter === 'learning' && entry.kind !== 'learning') return false;
+        if (logFilter === 'integrity' && entry.kind !== 'integrity') return false;
         if (
           (logFilter === 'video_open' ||
             logFilter === 'watch_heartbeat' ||
@@ -914,7 +1004,12 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         return true;
       })
       .sort((a, b) => b.timestampMs - a.timestampMs);
-  }, [loginLogs, engagementEvents, allLearnerReports, logFilter, logSearch]);
+  }, [loginLogs, engagementEvents, proctoringLogs, allLearnerReports, logFilter, logSearch]);
+
+  const totalIntegrityAlerts = useMemo(
+    () => proctoringLogs.filter(isProctoringViolationEvent).length,
+    [proctoringLogs],
+  );
 
   // Per-video engagement & learner coverage metrics
   const videoMetrics = useMemo(() => {
@@ -1122,7 +1217,25 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       'Watch Delta (s)': e.watchSecondsDelta,
     }));
 
-    exportAnalyticsWorkbook(videoRows, learnerRows, matrixRows, loginLogRows, learningLogRows);
+    const proctoringLogRows = proctoringLogs.map((p) => ({
+      'Date & Time': formatDateTime(p.createdAt ? p.createdAt.toMillis() : 0),
+      Email: p.userEmail,
+      Name: p.userName,
+      'Detected Event': p.eventLabel,
+      Stage: p.stage === 'quiz' ? 'Quiz Assessment' : 'Video Watch',
+      'Camera Status': formatCameraStatusLabel(p.cameraStatus),
+      'Video Title': p.videoTitle,
+      Details: p.details,
+    }));
+
+    exportAnalyticsWorkbook(
+      videoRows,
+      learnerRows,
+      matrixRows,
+      loginLogRows,
+      learningLogRows,
+      proctoringLogRows,
+    );
   };
 
   const handleExportSingleUser = (report: LearnerReport) => {
@@ -1193,12 +1306,22 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       'Watch Delta (s)': e.watchSecondsDelta,
     }));
 
+    const userProctoringRows = report.userProctoringLogs.map((p) => ({
+      'Date & Time': formatDateTime(p.createdAt ? p.createdAt.toMillis() : 0),
+      'Detected Event': p.eventLabel,
+      Stage: p.stage === 'quiz' ? 'Quiz Assessment' : 'Video Watch',
+      'Camera Status': formatCameraStatusLabel(p.cameraStatus),
+      'Video Title': p.videoTitle,
+      Details: p.details,
+    }));
+
     exportIndividualUserReport(
       report.email,
       summaryRows,
       detailRows,
       userLoginRows,
       userLearningRows,
+      userProctoringRows,
     );
   };
 
@@ -1305,10 +1428,15 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           }`}
         >
           <Activity className="w-4 h-4" />
-          <span>Login &amp; Learning Logs</span>
+          <span>Login, Learning &amp; Integrity Logs</span>
           <span className="font-mono text-xs tabular-nums text-slate-500">
-            ({loginLogs.length + engagementEvents.length})
+            ({loginLogs.length + engagementEvents.length + proctoringLogs.length})
           </span>
+          {totalIntegrityAlerts > 0 && (
+            <span className="font-mono text-[11px] font-bold text-rose-700 tabular-nums">
+              · {totalIntegrityAlerts} alert{totalIntegrityAlerts === 1 ? '' : 's'}
+            </span>
+          )}
         </button>
       </div>
 
@@ -1505,12 +1633,24 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                           }`}
                         >
                           <td className="py-3.5 px-4 max-w-[260px]">
-                            <div className="flex items-center gap-2 min-w-0">
+                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
                               <p className="font-semibold text-slate-900 truncate">{r.name}</p>
                               {r.isOverdueDefaulter && (
                                 <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 shrink-0 whitespace-nowrap">
                                   <AlertTriangle className="w-3 h-3 shrink-0" />
                                   <span>Defaulter</span>
+                                </span>
+                              )}
+                              {r.integrityAlertCount > 0 && (
+                                <span
+                                  title={`${r.integrityAlertCount} quiz integrity / camera alert(s)`}
+                                  className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 shrink-0 whitespace-nowrap"
+                                >
+                                  <ShieldAlert className="w-3 h-3 shrink-0" />
+                                  <span className="font-mono tabular-nums">
+                                    {r.integrityAlertCount} integrity alert
+                                    {r.integrityAlertCount === 1 ? '' : 's'}
+                                  </span>
                                 </span>
                               )}
                             </div>
@@ -1926,11 +2066,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       )}
 
       {/* ================================================================= */}
-      {/* TAB 3: GLOBAL LOGIN & LEARNING ACTIVITY LOGS                      */}
+      {/* TAB 3: GLOBAL LOGIN, LEARNING & INTEGRITY ACTIVITY LOGS           */}
       {/* ================================================================= */}
       {activeView === 'logs' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-medium text-slate-500">Total Login Sessions Logged</p>
@@ -1966,6 +2106,23 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 BDM signup logins waiting for admin approval
               </p>
             </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-medium text-slate-500">Integrity &amp; Camera Alerts</p>
+                <ShieldAlert className="w-4 h-4 text-rose-600" />
+              </div>
+              <p
+                className={`font-mono text-2xl font-bold mt-2 tabular-nums ${
+                  totalIntegrityAlerts > 0 ? 'text-rose-700' : 'text-slate-900'
+                }`}
+              >
+                {totalIntegrityAlerts}
+              </p>
+              <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                {proctoringLogs.length} total proctoring event(s) logged
+              </p>
+            </div>
           </div>
 
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1973,10 +2130,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
                 <div>
                   <h2 className="text-base font-semibold text-slate-900">
-                    Complete Login &amp; Learning Audit Trail
+                    Complete Login, Learning &amp; Integrity Audit Trail
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Filter by event type or search by learner email, name, or video title
+                    Review quiz camera sessions, screen-switch/copy/screenshot attempts, logins, and
+                    learning telemetry
                   </p>
                 </div>
                 <div className="relative w-full md:w-80">
@@ -1985,7 +2143,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                     type="search"
                     value={logSearch}
                     onChange={(e) => setLogSearch(e.target.value)}
-                    placeholder="Filter by email, name, or module..."
+                    placeholder="Filter by email, name, event, or module..."
                     className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
                   />
                 </div>
@@ -1995,6 +2153,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 {(
                   [
                     { id: 'all', label: 'All Activity' },
+                    { id: 'integrity', label: 'Integrity & Camera Alerts' },
                     { id: 'logins', label: 'Login Logs Only' },
                     { id: 'learning', label: 'All Learning Logs' },
                     { id: 'video_open', label: 'Video Opens' },
@@ -2002,20 +2161,33 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                     { id: 'quiz_submit', label: 'Failed Quiz Attempts' },
                     { id: 'quiz_pass', label: 'Quiz Passes' },
                   ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setLogFilter(item.id)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
-                      logFilter === item.id
-                        ? 'bg-[#0D2C45] text-white border-[#0D2C45]'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
+                ).map((item) => {
+                  const isActive = logFilter === item.id;
+                  const isAlertBtn = item.id === 'integrity';
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setLogFilter(item.id)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                        isActive
+                          ? isAlertBtn
+                            ? 'bg-rose-700 text-white border-rose-700'
+                            : 'bg-[#0D2C45] text-white border-[#0D2C45]'
+                          : isAlertBtn && totalIntegrityAlerts > 0
+                            ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {item.label}
+                      {item.id === 'integrity' && (
+                        <span className="ml-1.5 font-mono tabular-nums opacity-85">
+                          ({proctoringLogs.length})
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -2026,7 +2198,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                     <th className="py-3 px-4">Date &amp; Time</th>
                     <th className="py-3 px-4">Learner</th>
                     <th className="py-3 px-4">Log Type</th>
-                    <th className="py-3 px-4">Activity</th>
+                    <th className="py-3 px-4">Activity / Event</th>
                     <th className="py-3 px-4">Details</th>
                     <th className="py-3 px-4 text-right">Individual View</th>
                   </tr>
@@ -2035,14 +2207,21 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                   {unifiedLogs.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="py-10 text-center text-slate-500">
-                        No login or learning logs match your current filter.
+                        No logs match your current filter.
                       </td>
                     </tr>
                   ) : (
                     unifiedLogs.slice(0, 250).map((entry) => {
                       const hasProfile = allLearnerReports.some((r) => r.email === entry.email);
                       return (
-                        <tr key={entry.id} className="hover:bg-slate-50">
+                        <tr
+                          key={entry.id}
+                          className={
+                            entry.kind === 'integrity' && entry.statusTone === 'rose'
+                              ? 'bg-rose-50/40 hover:bg-rose-50/70'
+                              : 'hover:bg-slate-50'
+                          }
+                        >
                           <td className="py-3 px-4 font-mono text-slate-500 tabular-nums whitespace-nowrap">
                             {formatDateTime(entry.timestampMs)}
                           </td>
@@ -2051,7 +2230,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                             <p className="text-slate-500">{entry.email}</p>
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap font-medium text-slate-700">
-                            {entry.kind === 'login' ? 'Login' : 'Learning'}
+                            {entry.kind === 'integrity'
+                              ? 'Proctoring'
+                              : entry.kind === 'login'
+                                ? 'Login'
+                                : 'Learning'}
                           </td>
                           <td
                             className={`py-3 px-4 font-semibold whitespace-nowrap ${
@@ -2066,7 +2249,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                           >
                             {entry.title}
                           </td>
-                          <td className="py-3 px-4 text-slate-600 max-w-sm truncate">
+                          <td className="py-3 px-4 text-slate-600 max-w-sm truncate" title={entry.detail}>
                             {entry.detail}
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -2076,7 +2259,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                                 onClick={() =>
                                   openUserModal(
                                     entry.email,
-                                    entry.kind === 'login' ? 'login_logs' : 'learning_logs',
+                                    entry.kind === 'integrity'
+                                      ? 'integrity_logs'
+                                      : entry.kind === 'login'
+                                        ? 'login_logs'
+                                        : 'learning_logs',
                                   )
                                 }
                                 className="text-xs font-semibold text-[#1F6E82] hover:text-[#0D2C45] underline cursor-pointer"
@@ -2158,7 +2345,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
             </div>
 
             {/* Modal Sub-Tabs */}
-            <div className="px-6 border-b border-slate-200 bg-slate-50 flex items-center gap-6">
+            <div className="px-6 border-b border-slate-200 bg-slate-50 flex items-center gap-6 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setUserModalTab('status')}
@@ -2180,6 +2367,19 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 }`}
               >
                 Learning Logs ({selectedUserReport.userLearningLogs.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setUserModalTab('integrity_logs')}
+                className={`py-3 text-xs font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                  userModalTab === 'integrity_logs'
+                    ? 'border-rose-700 text-rose-700'
+                    : selectedUserReport.integrityAlertCount > 0
+                      ? 'border-transparent text-rose-700 hover:text-rose-900'
+                      : 'border-transparent text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                Integrity &amp; Camera ({selectedUserReport.userProctoringLogs.length})
               </button>
               <button
                 type="button"
@@ -2432,7 +2632,83 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 </div>
               )}
 
-              {/* SUB-TAB 3: INDIVIDUAL LOGIN LOGS */}
+              {/* SUB-TAB 3: INDIVIDUAL INTEGRITY & PROCTORING LOGS */}
+              {userModalTab === 'integrity_logs' && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Quiz Camera Proctoring &amp; Anti-Cheat Log
+                    </h3>
+                    <span className="font-mono text-xs text-slate-500 tabular-nums">
+                      {selectedUserReport.integrityAlertCount} alert(s) ·{' '}
+                      {selectedUserReport.userProctoringLogs.length} total event(s)
+                    </span>
+                  </div>
+                  {selectedUserReport.userProctoringLogs.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-8 text-center">
+                      No camera proctoring or integrity events recorded for this learner yet.
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto max-h-96 overflow-y-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-[11px] font-medium text-slate-500 bg-white sticky top-0">
+                            <th className="py-2.5 px-4">Date &amp; Time</th>
+                            <th className="py-2.5 px-4">Detected Event</th>
+                            <th className="py-2.5 px-4">Camera</th>
+                            <th className="py-2.5 px-4">Video Module</th>
+                            <th className="py-2.5 px-4">Details</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 text-xs">
+                          {selectedUserReport.userProctoringLogs.map((log) => {
+                            const tone = getProctoringTone(log);
+                            return (
+                              <tr
+                                key={log.id}
+                                className={
+                                  tone === 'rose'
+                                    ? 'bg-rose-50/40 hover:bg-rose-50/70'
+                                    : 'hover:bg-slate-50'
+                                }
+                              >
+                                <td className="py-2.5 px-4 font-mono text-slate-500 tabular-nums whitespace-nowrap">
+                                  {formatDateTime(log.createdAt ? log.createdAt.toMillis() : 0)}
+                                </td>
+                                <td
+                                  className={`py-2.5 px-4 font-semibold whitespace-nowrap ${
+                                    tone === 'emerald'
+                                      ? 'text-emerald-700'
+                                      : tone === 'rose'
+                                        ? 'text-rose-700'
+                                        : 'text-amber-700'
+                                  }`}
+                                >
+                                  {log.eventLabel}
+                                </td>
+                                <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">
+                                  {formatCameraStatusLabel(log.cameraStatus)}
+                                </td>
+                                <td className="py-2.5 px-4 font-medium text-slate-900">
+                                  {log.videoTitle}
+                                  <span className="ml-1.5 text-[11px] font-normal text-slate-400">
+                                    ({log.stage === 'quiz' ? 'Quiz' : 'Video'})
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-4 text-slate-600 max-w-xs truncate" title={log.details}>
+                                  {log.details || '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* SUB-TAB 4: INDIVIDUAL LOGIN LOGS */}
               {userModalTab === 'login_logs' && (
                 <div className="border border-slate-200 rounded-lg overflow-hidden">
                   <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">

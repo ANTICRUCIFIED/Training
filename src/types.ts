@@ -26,6 +26,7 @@ export const BLUEPRINT_LIMITS = {
   CONTRACT_PHONE_MAX: 40,
   CONTRACT_COUNTRY_MAX: 80,
   CONTRACT_ADDRESS_MAX: 500,
+  CONTRACT_NATIONAL_ID_MAX: 80,
   CONTRACT_PAYMENT_MAX: 200,
   CONTRACT_GBP_MAX: 160,
   CONTRACT_NOTE_MAX: 500,
@@ -33,6 +34,8 @@ export const BLUEPRINT_LIMITS = {
   CONTRACT_IMAGE_DATA_URL_MAX: 200000,
   BACKUP_SUMMARY_MAX: 240,
   BACKUP_PAYLOAD_MAX: 60000,
+  PROCTOR_EVENT_LABEL_MAX: 120,
+  PROCTOR_DETAILS_MAX: 300,
   EMAIL_PATTERN: /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/,
   ID_PATTERN: /^[a-zA-Z0-9_\-]+$/,
 } as const;
@@ -100,6 +103,8 @@ export interface UserProfileRecord {
   legalName: string;
   phone: string;
   country: string;
+  address: string;
+  nationalIdNumber: string;
   contactEmail: string;
   onboardingProfileCompletedAt: Timestamp | null;
   acceptedLegalAt?: Timestamp | null;
@@ -210,6 +215,7 @@ export interface SalesContractRecord {
   countryType: ContractCountryType;
   countryName: string;
   address: string;
+  nationalIdNumber: string;
   paymentMethod: string;
   gbpBusinessName: string;
   profilePhotoDataUrl: string;
@@ -229,6 +235,7 @@ export interface SalesContractSubmissionInput {
   countryType: ContractCountryType;
   countryName: string;
   address: string;
+  nationalIdNumber: string;
   paymentMethod: string;
   gbpBusinessName: string;
   profilePhotoDataUrl: string;
@@ -240,6 +247,8 @@ export interface OnboardingProfileInput {
   legalName: string;
   phone: string;
   country: string;
+  address: string;
+  nationalIdNumber: string;
   contactEmail: string;
 }
 
@@ -264,5 +273,44 @@ export interface BackupSnapshotRecord {
   actorEmail: string;
   summary: string;
   payloadJson: string;
+  createdAt: Timestamp | null;
+}
+
+export type ProctoringEventType =
+  | 'camera_granted'
+  | 'camera_denied'
+  | 'camera_revoked'
+  | 'camera_unavailable'
+  | 'camera_occluded'
+  | 'tab_switch'
+  | 'window_blur'
+  | 'screenshot_shortcut'
+  | 'copy_attempt'
+  | 'paste_attempt'
+  | 'cut_attempt'
+  | 'context_menu'
+  | 'print_attempt'
+  | 'devtools_shortcut';
+
+export type ProctoringCameraStatus =
+  | 'active'
+  | 'denied'
+  | 'unavailable'
+  | 'revoked'
+  | 'not_started';
+
+export interface ProctoringLogRecord {
+  id: string;
+  uid: string;
+  userEmail: string;
+  userName: string;
+  videoId: string;
+  videoTitle: string;
+  segment: Segment;
+  stage: 'watch' | 'quiz';
+  eventType: ProctoringEventType;
+  eventLabel: string;
+  details: string;
+  cameraStatus: ProctoringCameraStatus;
   createdAt: Timestamp | null;
 }

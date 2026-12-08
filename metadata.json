@@ -1,7 +1,9 @@
 {
   "name": "Cadence Training Platform",
   "description": "Role-based Sales and Operations training platform with Google OAuth, Google Drive video modules, Excel-uploaded questionnaires, sequential progression, and engagement analytics.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": [
+    "camera"
+  ],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

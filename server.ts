@@ -41,6 +41,7 @@ interface LearnerEventRequestBody {
   trackLabel?: unknown;
   certificateId?: unknown;
   issueDate?: unknown;
+  roleTitle?: unknown;
   courseTitle?: unknown;
   videoTitle?: unknown;
 }
@@ -490,12 +491,14 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
           year: 'numeric',
         }),
       );
+      const roleTitle = cleanSingleLine(body.roleTitle, 120, '');
       const videoTitle = cleanSingleLine(body.videoTitle, 200, '');
       built = buildCertificateIssuedEmail({
         certificateType: 'preliminary',
         learnerName,
         certificateId,
         issueDate,
+        roleTitle,
         videoTitle,
       });
       break;
@@ -511,6 +514,7 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
           year: 'numeric',
         }),
       );
+      const roleTitle = cleanSingleLine(body.roleTitle, 120, '');
       const courseTitle = cleanSingleLine(
         body.courseTitle,
         160,
@@ -522,6 +526,7 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
         learnerName,
         certificateId,
         issueDate,
+        roleTitle,
         courseTitle,
         videoTitle,
       });

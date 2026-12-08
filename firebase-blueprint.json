@@ -133,6 +133,18 @@
           "minLength": 0,
           "maxLength": 80
         },
+        "address": {
+          "type": "string",
+          "description": "Complete residential address as per National ID proof collected on first approved login.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "nationalIdNumber": {
+          "type": "string",
+          "description": "Official National ID / Government ID number collected on first approved login for contract preparation.",
+          "minLength": 0,
+          "maxLength": 80
+        },
         "contactEmail": {
           "type": "string",
           "format": "email",
@@ -678,9 +690,15 @@
         },
         "address": {
           "type": "string",
-          "description": "Full residential or business address.",
+          "description": "Full residential or business address as per National ID proof.",
           "minLength": 0,
           "maxLength": 500
+        },
+        "nationalIdNumber": {
+          "type": "string",
+          "description": "Contractor National ID / Government ID number as per ID proof.",
+          "minLength": 0,
+          "maxLength": 80
         },
         "paymentMethod": {
           "type": "string",
@@ -873,6 +891,113 @@
         "payloadJson",
         "createdAt"
       ]
+    },
+    "ProctoringLog": {
+      "title": "ProctoringLog",
+      "description": "Immutable quiz integrity and camera proctoring audit log entry.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Learner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Learner lowercase email address.",
+          "minLength": 5,
+          "maxLength": 254,
+          "pattern": "^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$"
+        },
+        "userName": {
+          "type": "string",
+          "description": "Learner display name snapshot.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "videoId": {
+          "type": "string",
+          "description": "Referenced TrainingVideo document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "videoTitle": {
+          "type": "string",
+          "description": "TrainingVideo title snapshot.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "segment": {
+          "type": "string",
+          "enum": ["sales", "operations", "both", "custom", "custom_list"],
+          "description": "Training segment."
+        },
+        "stage": {
+          "type": "string",
+          "enum": ["watch", "quiz"],
+          "description": "Whether the learner was watching the video or taking the quiz."
+        },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "camera_granted",
+            "camera_denied",
+            "camera_revoked",
+            "camera_unavailable",
+            "camera_occluded",
+            "tab_switch",
+            "window_blur",
+            "screenshot_shortcut",
+            "copy_attempt",
+            "paste_attempt",
+            "cut_attempt",
+            "context_menu",
+            "print_attempt",
+            "devtools_shortcut"
+          ],
+          "description": "Type of camera or assessment integrity event detected."
+        },
+        "eventLabel": {
+          "type": "string",
+          "description": "Human-readable label describing the detected event.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "details": {
+          "type": "string",
+          "description": "Additional context about the detected event or camera state.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "cameraStatus": {
+          "type": "string",
+          "enum": ["active", "denied", "unavailable", "revoked", "not_started"],
+          "description": "Camera proctoring state when the event occurred."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the proctoring or integrity event was logged."
+        }
+      },
+      "required": [
+        "uid",
+        "userEmail",
+        "userName",
+        "videoId",
+        "videoTitle",
+        "segment",
+        "stage",
+        "eventType",
+        "eventLabel",
+        "details",
+        "cameraStatus",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -919,6 +1044,10 @@
     "/backupSnapshots/{snapshotId}": {
       "schema": { "$ref": "#/entities/BackupSnapshot" },
       "description": "Immutable automatic change-triggered backup ledger capturing all learner and admin state mutations."
+    },
+    "/proctoringLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ProctoringLog" },
+      "description": "Immutable assessment camera proctoring and anti-cheat violation audit trail."
     }
   }
 }

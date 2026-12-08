@@ -33,6 +33,13 @@ import {
   getContractClausesForCountry,
 } from '../utils/contractTerms';
 import { RAC_FORGE_LOGO_PATH } from './BrandMark';
+import {
+  ATUL_SIGNATURE_PATH,
+  AUTHORIZED_SIGNATORY_NAME,
+  AUTHORIZED_SIGNATORY_TITLE,
+  COMPANY_LEGAL_NAME,
+  RAC_FORGE_STAMP_PATH,
+} from '../utils/officialAssets';
 
 interface SalesContractFormProps {
   user: User;
@@ -74,11 +81,14 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     userProfile?.legalName || user.displayName || '',
   );
   const [phone, setPhone] = useState(userProfile?.phone || '');
+  const [nationalIdNumber, setNationalIdNumber] = useState(
+    userProfile?.nationalIdNumber || '',
+  );
   const [countryType, setCountryType] = useState<ContractCountryType>(
     profileIsIndia ? 'india' : 'international',
   );
   const [countryName, setCountryName] = useState(profileIsIndia ? 'India' : profileCountry);
-  const [address, setAddress] = useState('');
+  const [address, setAddress] = useState(userProfile?.address || '');
   const [paymentMethod, setPaymentMethod] = useState('PayPal');
   const [gbpBusinessName, setGbpBusinessName] = useState('');
   const [profilePhotoDataUrl, setProfilePhotoDataUrl] = useState('');
@@ -108,6 +118,11 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     } else if (userProfile?.phone) {
       setPhone(userProfile.phone);
     }
+    if (contract.nationalIdNumber) {
+      setNationalIdNumber(contract.nationalIdNumber);
+    } else if (userProfile?.nationalIdNumber) {
+      setNationalIdNumber(userProfile.nationalIdNumber);
+    }
     if (contract.countryName && contract.status !== 'invited') {
       setCountryType(contract.countryType);
       setCountryName(
@@ -123,7 +138,11 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
         contract.countryType === 'india' ? 'India' : contract.countryName || '',
       );
     }
-    if (contract.address) setAddress(contract.address);
+    if (contract.address) {
+      setAddress(contract.address);
+    } else if (userProfile?.address) {
+      setAddress(userProfile.address);
+    }
     if (contract.paymentMethod) setPaymentMethod(contract.paymentMethod);
     if (contract.gbpBusinessName) setGbpBusinessName(contract.gbpBusinessName);
     if (contract.profilePhotoDataUrl) setProfilePhotoDataUrl(contract.profilePhotoDataUrl);
@@ -212,9 +231,14 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
   const validateStep1 = (): string | null => {
     if (fullName.trim().length < 2) return 'Please enter your full legal name.';
     if (phone.trim().length < 6) return 'Please enter a reachable phone number with country code.';
+    if (nationalIdNumber.trim().length < 4) {
+      return 'Please enter your National ID Number (as per government ID proof).';
+    }
     const resolvedCountry = countryType === 'india' ? 'India' : countryName.trim();
     if (resolvedCountry.length < 2) return 'Please enter your country of residence.';
-    if (address.trim().length < 8) return 'Please enter your complete residential address.';
+    if (address.trim().length < 8) {
+      return 'Please enter your complete address as per your National ID proof.';
+    }
     if (paymentMethod.trim().length < 2) {
       return 'Please specify your mutually agreed payment method (PayPal is preferred).';
     }
@@ -277,6 +301,7 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
         countryType,
         countryName: countryType === 'india' ? 'India' : countryName.trim(),
         address: address.trim(),
+        nationalIdNumber: nationalIdNumber.trim(),
         paymentMethod: paymentMethod.trim(),
         gbpBusinessName: gbpBusinessName.trim(),
         profilePhotoDataUrl,
@@ -427,6 +452,12 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
                 </p>
               </div>
               <div>
+                <p className="text-slate-500">National ID Number</p>
+                <p className="font-semibold text-slate-900 mt-0.5 font-mono tabular-nums">
+                  {contract.nationalIdNumber || '—'}
+                </p>
+              </div>
+              <div>
                 <p className="text-slate-500">Country &amp; Regime</p>
                 <p className="font-semibold text-slate-900 mt-0.5">
                   {contract.countryName} (
@@ -434,7 +465,7 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
                 </p>
               </div>
               <div className="sm:col-span-2">
-                <p className="text-slate-500">Residential Address</p>
+                <p className="text-slate-500">Complete Address (As Per National ID Proof)</p>
                 <p className="font-medium text-slate-900 mt-0.5">{contract.address}</p>
               </div>
               <div>
@@ -501,22 +532,46 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
             </div>
 
             <div>
-              <p className="text-xs font-semibold text-slate-700 mb-2">Administrator Approval</p>
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-1">
-                <p className="font-semibold text-slate-900">
-                  {isApproved ? 'Approved & Executed' : 'Awaiting Review by RAC Forge Admin'}
-                </p>
-                {contract.reviewedBy && (
-                  <p className="text-slate-600">Reviewed By: {contract.reviewedBy}</p>
-                )}
-                {contract.reviewedAt && (
-                  <p className="text-slate-500 font-mono tabular-nums">
-                    Date: {formatDate(contract.reviewedAt)}
+              <p className="text-xs font-semibold text-slate-700 mb-2">
+                Authorized Signatory &amp; Official Seal ({COMPANY_LEGAL_NAME})
+              </p>
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <img
+                      src={ATUL_SIGNATURE_PATH}
+                      alt={`${AUTHORIZED_SIGNATORY_NAME} signature`}
+                      className="h-12 object-contain"
+                    />
+                    <p className="font-semibold text-slate-900 mt-1">
+                      {AUTHORIZED_SIGNATORY_NAME}
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      {AUTHORIZED_SIGNATORY_TITLE} · {COMPANY_LEGAL_NAME}
+                    </p>
+                  </div>
+                  <img
+                    src={RAC_FORGE_STAMP_PATH}
+                    alt="Officially Verified RAC Forge Private Limited seal"
+                    className="w-16 h-16 object-contain mix-blend-multiply shrink-0"
+                  />
+                </div>
+                <div className="pt-2 border-t border-slate-200/80 space-y-0.5">
+                  <p className="font-semibold text-slate-900">
+                    {isApproved ? 'Approved & Executed' : 'Awaiting Countersign Review by Admin'}
                   </p>
-                )}
-                {contract.reviewNote && (
-                  <p className="text-slate-600 pt-1">Remark: {contract.reviewNote}</p>
-                )}
+                  {contract.reviewedBy && (
+                    <p className="text-slate-600">Reviewed By: {contract.reviewedBy}</p>
+                  )}
+                  {contract.reviewedAt && (
+                    <p className="text-slate-500 font-mono tabular-nums">
+                      Date: {formatDate(contract.reviewedAt)}
+                    </p>
+                  )}
+                  {contract.reviewNote && (
+                    <p className="text-slate-600 pt-0.5">Remark: {contract.reviewNote}</p>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -767,9 +822,32 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
                   </div>
                 )}
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      National ID Number (As Per ID Proof) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX}
+                      value={nationalIdNumber}
+                      onChange={(e) => setNationalIdNumber(e.target.value)}
+                      placeholder="e.g., Aadhaar, PAN, Passport, SSN, or Gov ID"
+                      className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white font-mono"
+                    />
+                  </div>
+                  <div className="flex items-end">
+                    <p className="text-[11px] text-slate-500 leading-relaxed pb-1">
+                      Pre-filled from your first-login legal profile. Ensure this matches your
+                      official government photo ID and residential address below.
+                    </p>
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Complete Residential Address *
+                    Complete Address (As Per National ID Proof) *
                   </label>
                   <div className="relative">
                     <MapPin className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
@@ -779,7 +857,7 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
                       maxLength={BLUEPRINT_LIMITS.CONTRACT_ADDRESS_MAX}
                       value={address}
                       onChange={(e) => setAddress(e.target.value)}
-                      placeholder="Street address, city, state/province, postal/ZIP code"
+                      placeholder="House/flat no., street, city, state/province, postal/ZIP code"
                       className="w-full pl-9 pr-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
                     />
                   </div>
@@ -990,8 +1068,10 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
               <div className="sm:col-span-9 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
-                  <span className="text-slate-500 block">Signer Name</span>
-                  <span className="font-semibold text-slate-900">{fullName}</span>
+                  <span className="text-slate-500 block">Signer Name &amp; National ID</span>
+                  <span className="font-semibold text-slate-900">
+                    {fullName} · <span className="font-mono">{nationalIdNumber}</span>
+                  </span>
                 </div>
                 <div>
                   <span className="text-slate-500 block">Jurisdiction</span>

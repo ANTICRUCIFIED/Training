@@ -215,6 +215,7 @@ export function exportAnalyticsWorkbook(
   matrixRows?: Array<Record<string, string | number>>,
   loginLogRows?: Array<Record<string, string | number>>,
   learningLogRows?: Array<Record<string, string | number>>,
+  proctoringLogRows?: Array<Record<string, string | number>>,
 ): void {
   const wb = XLSX.utils.book_new();
   const videoSheet = XLSX.utils.json_to_sheet(videoRows);
@@ -233,6 +234,10 @@ export function exportAnalyticsWorkbook(
     const learningSheet = XLSX.utils.json_to_sheet(learningLogRows);
     XLSX.utils.book_append_sheet(wb, learningSheet, 'Learning Logs');
   }
+  if (proctoringLogRows && proctoringLogRows.length > 0) {
+    const proctorSheet = XLSX.utils.json_to_sheet(proctoringLogRows);
+    XLSX.utils.book_append_sheet(wb, proctorSheet, 'Integrity & Proctoring Logs');
+  }
   XLSX.writeFile(wb, 'racforge_training_analytics.xlsx');
 }
 
@@ -242,6 +247,7 @@ export function exportIndividualUserReport(
   videoStatusRows: Array<Record<string, string | number>>,
   loginLogRows?: Array<Record<string, string | number>>,
   learningLogRows?: Array<Record<string, string | number>>,
+  proctoringLogRows?: Array<Record<string, string | number>>,
 ): void {
   const wb = XLSX.utils.book_new();
   const summarySheet = XLSX.utils.json_to_sheet(summaryRows);
@@ -255,6 +261,10 @@ export function exportIndividualUserReport(
   if (learningLogRows && learningLogRows.length > 0) {
     const learningSheet = XLSX.utils.json_to_sheet(learningLogRows);
     XLSX.utils.book_append_sheet(wb, learningSheet, 'Learning Logs');
+  }
+  if (proctoringLogRows && proctoringLogRows.length > 0) {
+    const proctorSheet = XLSX.utils.json_to_sheet(proctoringLogRows);
+    XLSX.utils.book_append_sheet(wb, proctorSheet, 'Integrity & Proctoring Logs');
   }
   const safeName = userEmail.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase();
   XLSX.writeFile(wb, `racforge_user_report_${safeName}.xlsx`);

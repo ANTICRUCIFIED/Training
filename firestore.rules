@@ -132,7 +132,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'legalName', 'phone', 'country', 'contactEmail', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'legalName', 'phone', 'country', 'address', 'nationalIdNumber', 'contactEmail', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.uid == userId
         && data.uid == request.auth.uid
@@ -143,6 +143,8 @@ service cloud.firestore {
         && (!('legalName' in data) || (data.legalName is string && data.legalName.size() <= 120))
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
         && (!('country' in data) || (data.country is string && data.country.size() <= 80))
+        && (!('address' in data) || (data.address is string && data.address.size() <= 500))
+        && (!('nationalIdNumber' in data) || (data.nationalIdNumber is string && data.nationalIdNumber.size() <= 80))
         && (!('contactEmail' in data) || isValidEmailId(data.contactEmail))
         && (!('onboardingProfileCompletedAt' in data) || data.onboardingProfileCompletedAt is timestamp)
         && (!('acceptedLegalAt' in data) || data.acceptedLegalAt is timestamp)
@@ -284,7 +286,7 @@ service cloud.firestore {
 
     function isValidSalesContract(data, emailId) {
       return data.keys().hasAll(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
         && isValidEmailId(data.email)
         && data.email == emailId
         && data.uid is string && data.uid.size() <= 128 && (data.uid == '' || isValidId(data.uid))
@@ -298,6 +300,7 @@ service cloud.firestore {
         && data.countryType is string && data.countryType in ['india', 'international']
         && data.countryName is string && data.countryName.size() <= 80
         && data.address is string && data.address.size() <= 500
+        && (!('nationalIdNumber' in data) || (data.nationalIdNumber is string && data.nationalIdNumber.size() <= 80))
         && data.paymentMethod is string && data.paymentMethod.size() <= 200
         && data.gbpBusinessName is string && data.gbpBusinessName.size() <= 160
         && isValidDataImageUrl(data.profilePhotoDataUrl, 200000)
@@ -355,6 +358,66 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidProctoringLog(data) {
+      return data.keys().hasAll([
+          'uid',
+          'userEmail',
+          'userName',
+          'videoId',
+          'videoTitle',
+          'segment',
+          'stage',
+          'eventType',
+          'eventLabel',
+          'details',
+          'cameraStatus',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'userEmail',
+          'userName',
+          'videoId',
+          'videoTitle',
+          'segment',
+          'stage',
+          'eventType',
+          'eventLabel',
+          'details',
+          'cameraStatus',
+          'createdAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && isValidEmailId(data.userEmail)
+        && data.userEmail == userEmail()
+        && data.userName is string && data.userName.size() <= 120
+        && isValidId(data.videoId)
+        && data.videoTitle is string && data.videoTitle.size() >= 1 && data.videoTitle.size() <= 200
+        && isValidSegment(data.segment)
+        && data.stage is string && data.stage in ['watch', 'quiz']
+        && data.eventType is string && data.eventType in [
+          'camera_granted',
+          'camera_denied',
+          'camera_revoked',
+          'camera_unavailable',
+          'camera_occluded',
+          'tab_switch',
+          'window_blur',
+          'screenshot_shortcut',
+          'copy_attempt',
+          'paste_attempt',
+          'cut_attempt',
+          'context_menu',
+          'print_attempt',
+          'devtools_shortcut'
+        ]
+        && data.eventLabel is string && data.eventLabel.size() >= 1 && data.eventLabel.size() <= 120
+        && data.details is string && data.details.size() <= 300
+        && data.cameraStatus is string && data.cameraStatus in ['active', 'denied', 'unavailable', 'revoked', 'not_started']
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -404,7 +467,7 @@ service cloud.firestore {
       allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'legalName', 'phone', 'country', 'contactEmail', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'legalName', 'phone', 'country', 'address', 'nationalIdNumber', 'contactEmail', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'updatedAt'])
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && (!('acceptedLegalAt' in incoming()) || incoming().acceptedLegalAt == request.time || (('acceptedLegalAt' in existing()) && incoming().acceptedLegalAt == existing().acceptedLegalAt))
@@ -625,6 +688,9 @@ service cloud.firestore {
             && incoming().phone.size() >= 6
             && incoming().countryName.size() >= 2
             && incoming().address.size() >= 8
+            && ('nationalIdNumber' in incoming())
+            && incoming().nationalIdNumber is string
+            && incoming().nationalIdNumber.size() >= 4
             && incoming().paymentMethod.size() >= 2
             && incoming().profilePhotoDataUrl.size() >= 30
             && incoming().signatureDataUrl.size() >= 30
@@ -633,7 +699,7 @@ service cloud.firestore {
             && incoming().reviewedBy == ''
             && incoming().reviewedAt == null
             && incoming().reviewNote == ''
-            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'status', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'status', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt'])
           )
         );
       allow delete: if isBootstrapAdmin() && isValidEmailId(emailId);
@@ -663,6 +729,20 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if false;
+    }
+
+    // Immutable Assessment Camera Proctoring & Integrity Audit Logs
+    match /proctoringLogs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isValidProctoringLog(incoming())
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
+        && (isAdmin() || hasVideoAccess(get(/databases/$(database)/documents/videos/$(incoming().videoId)).data));
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(logId);
     }
   }
 }

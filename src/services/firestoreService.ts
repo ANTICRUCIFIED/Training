@@ -45,6 +45,9 @@ import {
   type OnboardingProfileInput,
   type OnboardingStage,
   type PdfResource,
+  type ProctoringCameraStatus,
+  type ProctoringEventType,
+  type ProctoringLogRecord,
   type QuizQuestion,
   type SalesContractRecord,
   type SalesContractStatus,
@@ -394,6 +397,8 @@ function mapUserProfileData(
     legalName: String(data.legalName ?? ''),
     phone: String(data.phone ?? ''),
     country: String(data.country ?? ''),
+    address: String(data.address ?? ''),
+    nationalIdNumber: String(data.nationalIdNumber ?? ''),
     contactEmail: normalizeEmail(String(data.contactEmail ?? data.email ?? '')),
     onboardingProfileCompletedAt:
       (data.onboardingProfileCompletedAt as UserProfileRecord['onboardingProfileCompletedAt']) ??
@@ -440,6 +445,8 @@ export async function syncSignedInUserProfile(
           profile.legalName.trim().length >= 2 &&
           profile.phone.trim().length >= 6 &&
           profile.country.trim().length >= 2 &&
+          profile.address.trim().length >= 8 &&
+          profile.nationalIdNumber.trim().length >= 4 &&
           isValidEmail(profile.contactEmail || profile.email),
       );
       const updatePayload: Record<string, unknown> = {
@@ -522,6 +529,8 @@ export async function syncSignedInUserProfile(
           legalName: '',
           phone: '',
           country: '',
+          address: '',
+          nationalIdNumber: '',
           contactEmail: email,
           onboardingProfileCompletedAt: null,
           acceptedLegalAt: null,
@@ -546,16 +555,26 @@ export async function saveOnboardingProfile(
   const legalName = input.legalName.trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
   const phone = input.phone.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_PHONE_MAX);
   const country = input.country.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_COUNTRY_MAX);
+  const address = input.address.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_ADDRESS_MAX);
+  const nationalIdNumber = input.nationalIdNumber
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX);
   const contactEmail = normalizeEmail(input.contactEmail);
 
   if (legalName.length < 2) {
-    throw new Error('Please enter your full name as per your legal documents.');
+    throw new Error('Please enter your full name as per your National ID proof.');
   }
   if (phone.length < 6) {
     throw new Error('Please enter a valid phone number including country code.');
   }
   if (country.length < 2) {
     throw new Error('Please select or enter your country.');
+  }
+  if (nationalIdNumber.length < 4) {
+    throw new Error('Please enter your National ID Number (as per government ID proof).');
+  }
+  if (address.length < 8) {
+    throw new Error('Please enter your complete address as per your National ID proof.');
   }
   if (!isValidEmail(contactEmail)) {
     throw new Error('Please enter a valid email address.');
@@ -568,6 +587,8 @@ export async function saveOnboardingProfile(
       legalName,
       phone,
       country,
+      address,
+      nationalIdNumber,
       contactEmail,
       onboardingProfileCompletedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -577,13 +598,15 @@ export async function saveOnboardingProfile(
       collectionName: 'users',
       documentId: user.uid,
       action: 'update',
-      summary: `Saved onboarding legal/contact details — ${legalName} (${country})`,
+      summary: `Saved onboarding legal/agreement details — ${legalName} (${country})`,
       payload: {
         uid: user.uid,
         email: normalizeEmail(user.email),
         legalName,
         phone,
         country,
+        address,
+        nationalIdNumber,
         contactEmail,
         onboardingProfileCompletedAtIso: new Date().toISOString(),
       },
@@ -602,6 +625,8 @@ export async function saveOnboardingProfile(
       legalName,
       phone,
       country,
+      address,
+      nationalIdNumber,
       contactEmail,
       onboardingProfileCompletedAt: null,
       acceptedLegalAt: null,
@@ -2320,6 +2345,124 @@ export function subscribeLoginLogs(
 }
 
 // ---------------------------------------------------------------------------
+// Assessment Camera Proctoring & Anti-Cheat Integrity Audit Logs
+// ---------------------------------------------------------------------------
+
+const VALID_PROCTOR_EVENTS = new Set<ProctoringEventType>([
+  'camera_granted',
+  'camera_denied',
+  'camera_revoked',
+  'camera_unavailable',
+  'camera_occluded',
+  'tab_switch',
+  'window_blur',
+  'screenshot_shortcut',
+  'copy_attempt',
+  'paste_attempt',
+  'cut_attempt',
+  'context_menu',
+  'print_attempt',
+  'devtools_shortcut',
+]);
+
+const VALID_CAMERA_STATUSES = new Set<ProctoringCameraStatus>([
+  'active',
+  'denied',
+  'unavailable',
+  'revoked',
+  'not_started',
+]);
+
+export async function recordProctoringLog(params: {
+  user: User;
+  userName?: string;
+  video: TrainingVideo;
+  stage: 'watch' | 'quiz';
+  eventType: ProctoringEventType;
+  eventLabel: string;
+  details?: string;
+  cameraStatus: ProctoringCameraStatus;
+}): Promise<void> {
+  const { user, video } = params;
+  if (!user.email || !video.id) return;
+  const email = normalizeEmail(user.email);
+  if (!isValidEmail(email)) return;
+
+  const logId = makeSafeId('proc');
+  const path = `proctoringLogs/${logId}`;
+  const safeName = (params.userName || user.displayName || email)
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+  const safeVideoTitle = (video.title.trim() || video.id).slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
+  const safeEventType: ProctoringEventType = VALID_PROCTOR_EVENTS.has(params.eventType)
+    ? params.eventType
+    : 'window_blur';
+  const safeCameraStatus: ProctoringCameraStatus = VALID_CAMERA_STATUSES.has(params.cameraStatus)
+    ? params.cameraStatus
+    : 'not_started';
+  const safeEventLabel =
+    params.eventLabel.trim().slice(0, BLUEPRINT_LIMITS.PROCTOR_EVENT_LABEL_MAX) || safeEventType;
+  const safeDetails = (params.details ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.PROCTOR_DETAILS_MAX);
+
+  try {
+    await setDoc(doc(db, 'proctoringLogs', logId), {
+      uid: user.uid,
+      userEmail: email,
+      userName: safeName,
+      videoId: video.id,
+      videoTitle: safeVideoTitle,
+      segment: sanitizeSegment(video.segment),
+      stage: params.stage === 'quiz' ? 'quiz' : 'watch',
+      eventType: safeEventType,
+      eventLabel: safeEventLabel,
+      details: safeDetails,
+      cameraStatus: safeCameraStatus,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    // Non-blocking fallback warning so proctoring logging failures never crash learner UI
+    console.warn(`Proctoring log write failed at ${path}:`, error);
+  }
+}
+
+export function subscribeProctoringLogs(
+  onData: (logs: ProctoringLogRecord[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'proctoringLogs'), orderBy('createdAt', 'desc'), limit(500));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: ProctoringLogRecord[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const rawEvent = String(data.eventType ?? 'window_blur') as ProctoringEventType;
+        const rawCam = String(data.cameraStatus ?? 'not_started') as ProctoringCameraStatus;
+        return {
+          id: d.id,
+          uid: String(data.uid ?? ''),
+          userEmail: normalizeEmail(String(data.userEmail ?? '')),
+          userName: String(data.userName ?? ''),
+          videoId: String(data.videoId ?? ''),
+          videoTitle: String(data.videoTitle ?? ''),
+          segment: sanitizeSegment(String(data.segment ?? 'operations')),
+          stage: data.stage === 'quiz' ? 'quiz' : 'watch',
+          eventType: VALID_PROCTOR_EVENTS.has(rawEvent) ? rawEvent : 'window_blur',
+          eventLabel: String(data.eventLabel ?? rawEvent),
+          details: String(data.details ?? ''),
+          cameraStatus: VALID_CAMERA_STATUSES.has(rawCam) ? rawCam : 'not_started',
+          createdAt: data.createdAt ?? null,
+        };
+      });
+      onData(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'proctoringLogs');
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Sales Team Independent Contractor Agreements & Cross-Project CRM Gate
 // ---------------------------------------------------------------------------
 
@@ -2351,6 +2494,7 @@ function mapSalesContract(id: string, data: Record<string, unknown>): SalesContr
     countryType,
     countryName: String(data.countryName ?? (countryType === 'india' ? 'India' : '')),
     address: String(data.address ?? ''),
+    nationalIdNumber: String(data.nationalIdNumber ?? ''),
     paymentMethod: String(data.paymentMethod ?? ''),
     gbpBusinessName: String(data.gbpBusinessName ?? ''),
     profilePhotoDataUrl: String(data.profilePhotoDataUrl ?? ''),
@@ -2511,6 +2655,7 @@ export async function shareSalesContracts(
           countryType: 'india',
           countryName: 'India',
           address: '',
+          nationalIdNumber: '',
           paymentMethod: '',
           gbpBusinessName: '',
           profilePhotoDataUrl: '',
@@ -2571,6 +2716,9 @@ export async function submitSalesContract(
     input.countryType === 'india' ? 'India' : input.countryName.trim()
   ).slice(0, BLUEPRINT_LIMITS.CONTRACT_COUNTRY_MAX);
   const safeAddress = input.address.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_ADDRESS_MAX);
+  const safeNationalId = input.nationalIdNumber
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX);
   const safePayment = input.paymentMethod.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX);
   const safeGbp = input.gbpBusinessName.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_GBP_MAX);
   const safeClauses = Array.from(new Set(input.acceptedClauses)).slice(0, 20);
@@ -2584,6 +2732,7 @@ export async function submitSalesContract(
       countryType: input.countryType,
       countryName: safeCountryName,
       address: safeAddress,
+      nationalIdNumber: safeNationalId,
       paymentMethod: safePayment,
       gbpBusinessName: safeGbp,
       profilePhotoDataUrl: input.profilePhotoDataUrl.slice(
@@ -2616,6 +2765,7 @@ export async function submitSalesContract(
         countryType: input.countryType,
         countryName: safeCountryName,
         address: safeAddress,
+        nationalIdNumber: safeNationalId,
         paymentMethod: safePayment,
         gbpBusinessName: safeGbp,
         acceptedClauses: safeClauses,
@@ -2666,6 +2816,7 @@ export async function approveSalesContract(
         countryType: contract.countryType,
         countryName: contract.countryName,
         address: contract.address,
+        nationalIdNumber: contract.nationalIdNumber,
         paymentMethod: contract.paymentMethod,
         gbpBusinessName: contract.gbpBusinessName,
         acceptedClauses: contract.acceptedClauses,

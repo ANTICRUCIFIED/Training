@@ -169,26 +169,26 @@ export function wrapBrandedEmail({
 
 export function buildPortalInvitationEmail(params: {
   recipientEmail: string;
-  customNote?: string;
 }): { subject: string; html: string } {
   const safeEmail = escapeHtml(params.recipientEmail.trim().toLowerCase());
-  const safeNote = (params.customNote ?? '').trim();
   const safePortal = escapeHtml(TRAINING_PORTAL_URL);
 
-  const noteBlock = safeNote
-    ? `<div style="margin:16px 0;padding:14px 16px;background-color:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;font-size:13px;color:#1e3a8a;">
-        <div style="font-weight:700;font-size:11px;letter-spacing:0.6px;text-transform:uppercase;color:#1d4ed8;margin-bottom:4px;">Note from Administrator</div>
-        ${escapeHtml(safeNote).replace(/\n/g, '<br />')}
-      </div>`
-    : '';
-
   const bodyHtml = `
-    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">You&apos;re Invited to the RAC Forge Training Portal</h1>
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Invitation: Independent Business Development Manager (BDM) Onboarding</h1>
     <p style="margin:0 0 14px;">Hello,</p>
     <p style="margin:0 0 14px;">
-      You have been invited by the <strong>RAC Forge Pvt. Ltd.</strong> administration team to register on the <strong>RAC Forge Training Academy Portal</strong>.
+      Thank you for applying for the <strong>Independent Business Development Manager (BDM)</strong> role at <strong>RAC Forge Pvt. Ltd.</strong>
     </p>
-    ${noteBlock}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#fffbeb;border:1px solid #fde68a;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;color:#78350f;">
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#b45309;margin-bottom:6px;">Please Confirm — 100% Commission-Based Role</div>
+          <div style="font-size:13px;line-height:1.6;">
+            We believe you are aware that this is a <strong>completely commission-based independent engagement</strong>, where earnings are generated strictly upon successfully closing verified sales. If you are confident and ready to work and succeed in this performance-driven setting, please feel free to join our onboarding training module below.
+          </div>
+        </td>
+      </tr>
+    </table>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
       <tr>
         <td style="padding:16px 18px;">
@@ -200,23 +200,22 @@ export function buildPortalInvitationEmail(params: {
       </tr>
     </table>
     <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#2563eb;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Open Training Portal &amp; Sign Up</a>
+      <a href="${safePortal}" style="display:inline-block;background-color:#2563eb;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Join BDM Training Module</a>
     </div>
     <h2 style="margin:18px 0 8px;font-size:15px;color:#0f172a;">How to Get Started</h2>
     <ol style="margin:0;padding-left:20px;color:#334155;">
       <li style="margin-bottom:6px;">Open <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;">${safePortal}</a> and review the Terms of Service &amp; Privacy Policy.</li>
-      <li style="margin-bottom:6px;">Sign in with Google using <strong>${safeEmail}</strong>.</li>
-      <li style="margin-bottom:6px;">Enter your full name and requested details to submit your signup request for administrator approval.</li>
-      <li>Once approved, you will receive a confirmation email from <strong>${TRAINING_MAIL_SENDER}</strong> with immediate access to your training modules.</li>
+      <li style="margin-bottom:6px;">Sign in with Google using <strong>${safeEmail}</strong> &mdash; your email is already <strong>pre-approved</strong> for our Sales Training track.</li>
+      <li style="margin-bottom:6px;">Complete your first-login agreement preparation details to enter your training videos and assessment immediately.</li>
     </ol>
   `;
 
   return {
-    subject: 'Invitation: Sign Up for the RAC Forge Training Academy Portal',
+    subject: 'Thank You for Applying — Independent Business Development Manager Training Invitation (RAC Forge Pvt. Ltd.)',
     html: wrapBrandedEmail({
       bodyHtml,
       portalLabel: 'TRAINING ACADEMY',
-      signOffName: 'RAC Forge Training Administration',
+      signOffName: 'RAC Forge Talent & Training Administration',
     }),
   };
 }
@@ -359,6 +358,7 @@ export function buildCertificateIssuedEmail(params: {
   learnerName: string;
   certificateId: string;
   issueDate: string;
+  roleTitle?: string;
   courseTitle?: string;
   videoTitle?: string;
 }): { subject: string; html: string } {
@@ -366,8 +366,11 @@ export function buildCertificateIssuedEmail(params: {
   const safeName = escapeHtml(params.learnerName.trim() || 'Learner');
   const safeCertId = escapeHtml(params.certificateId.trim());
   const safeDate = escapeHtml(params.issueDate.trim());
+  const resolvedRoleTitle =
+    (params.roleTitle ?? '').trim() || 'Regulatory Affairs and Compliance Expert';
+  const safeRoleTitle = escapeHtml(resolvedRoleTitle);
   const resolvedCourseTitle = isPreliminary
-    ? 'Preliminary Training Program'
+    ? `Preliminary Training Program — ${resolvedRoleTitle}`
     : (params.courseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE;
   const safeCourseTitle = escapeHtml(resolvedCourseTitle);
   const safeVideoTitle = escapeHtml((params.videoTitle ?? '').trim());
@@ -375,11 +378,11 @@ export function buildCertificateIssuedEmail(params: {
 
   const certificateHeading = isPreliminary
     ? 'PRELIMINARY TRAINING CERTIFICATE'
-    : 'CERTIFICATE OF COMPLETION';
+    : 'COURSE COMPLETION CERTIFICATE';
 
   const citationCopy = isPreliminary
-    ? `has successfully completed all required modules and assessments of the <strong>RAC Forge Preliminary Training Program</strong> prior to onboarding.`
-    : `has successfully completed the <strong>${safeCourseTitle}</strong> and demonstrated proficiency across all required regulatory and compliance assessments.`;
+    ? `has successfully completed all required Preliminary Training modules and passed the mandatory assessments for the <strong>${safeRoleTitle}</strong> role prior to onboarding with <strong>RAC Forge Private Limited</strong>.`
+    : `has successfully completed the <strong>${safeCourseTitle}</strong> for the <strong>${safeRoleTitle}</strong> role and passed all required regulatory and compliance assessments conducted by <strong>RAC Forge Private Limited</strong>.`;
 
   const accentBorder = isPreliminary ? '#1F6E82' : '#B59449';
   const accentBg = isPreliminary ? '#f0fdfa' : '#fffbeb';
@@ -387,11 +390,11 @@ export function buildCertificateIssuedEmail(params: {
 
   const bodyHtml = `
     <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">
-      ${isPreliminary ? 'Preliminary Training Certificate Awarded' : `Certificate Awarded — ${safeCourseTitle}`}
+      ${isPreliminary ? `Preliminary Certificate Awarded (${safeRoleTitle})` : `Course Completion Certificate Awarded (${safeRoleTitle})`}
     </h1>
     <p style="margin:0 0 14px;">Congratulations ${safeName},</p>
     <p style="margin:0 0 18px;">
-      We are pleased to formally recognize your achievement at <strong>RAC Forge Pvt. Ltd.</strong> Below is your official digital certificate summary. You can download your print-ready landscape PDF copy directly inside the Training Portal at any time.
+      We are pleased to formally recognize your achievement at <strong>RAC Forge Private Limited</strong>. Below is your official digital certificate summary. You can download or print your full-page A4 landscape PDF copy directly inside the Training Portal at any time.
     </p>
 
     <!-- Styled Certificate Plaque -->
@@ -400,16 +403,19 @@ export function buildCertificateIssuedEmail(params: {
         <td style="background-color:#ffffff;border:2px solid ${accentBorder};border-radius:6px;padding:24px 20px;text-align:center;">
           <img
             src="${RACFORGE_LOGO_URL}"
-            alt="RAC Forge Pvt. Ltd."
+            alt="RAC Forge Private Limited"
             width="42"
             height="42"
             style="display:block;margin:0 auto 10px;width:42px;height:42px;object-fit:contain;"
           />
           <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:${accentBorder};text-transform:uppercase;">
-            RAC FORGE PVT. LTD. &middot; TRAINING ACADEMY
+            RAC FORGE PRIVATE LIMITED &middot; TRAINING ACADEMY
           </div>
           <div style="font-size:19px;font-weight:700;letter-spacing:1.2px;color:#0f172a;margin-top:8px;">
             ${certificateHeading}
+          </div>
+          <div style="font-size:11px;font-weight:700;letter-spacing:0.9px;color:${accentBorder};text-transform:uppercase;margin-top:6px;">
+            FOR THE ${safeRoleTitle.toUpperCase()} ROLE
           </div>
           <div style="font-size:12px;color:#64748b;margin-top:12px;text-transform:uppercase;letter-spacing:0.8px;">
             This certifies that
@@ -425,6 +431,10 @@ export function buildCertificateIssuedEmail(params: {
               <td align="left" style="font-size:11px;color:#475569;">
                 <span style="color:#64748b;">Certificate ID:</span><br />
                 <strong style="font-family:Courier,monospace;color:#0f172a;">${safeCertId}</strong>
+              </td>
+              <td align="center" style="font-size:11px;color:#475569;">
+                <span style="color:#64748b;">Authorized Signatory:</span><br />
+                <strong style="color:#0D2C45;">Atul Sharma Sankhyayan</strong>
               </td>
               <td align="right" style="font-size:11px;color:#475569;">
                 <span style="color:#64748b;">Date of Issue:</span><br />
@@ -445,21 +455,21 @@ export function buildCertificateIssuedEmail(params: {
     }
 
     <div style="margin:20px 0 8px;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Download Official PDF Certificate</a>
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Download Official Full-Page A4 PDF Certificate</a>
     </div>
   `;
 
   const subject = isPreliminary
-    ? `Preliminary Training Certificate Awarded — ${params.learnerName.trim() || 'RAC Forge Trainee'}`
-    : `Certificate of Completion: ${resolvedCourseTitle} — ${params.learnerName.trim() || 'RAC Forge Graduate'}`;
+    ? `Preliminary Certificate (${resolvedRoleTitle}) Awarded — ${params.learnerName.trim() || 'RAC Forge Trainee'}`
+    : `Course Completion Certificate (${resolvedRoleTitle}) — ${params.learnerName.trim() || 'RAC Forge Graduate'}`;
 
   return {
     subject,
     html: wrapBrandedEmail({
       bodyHtml,
       portalLabel: 'TRAINING ACADEMY',
-      signOffName: 'Director of Regulatory Affairs & Training',
-      signOffDesignation: 'RAC Forge Pvt. Ltd. · Training Academy',
+      signOffName: 'Atul Sharma Sankhyayan',
+      signOffDesignation: 'Authorized Signatory · RAC Forge Private Limited',
     }),
   };
 }

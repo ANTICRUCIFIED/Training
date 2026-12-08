@@ -212,20 +212,23 @@ export function exportContractsToExcel(params: {
     const legalName = c.fullName || profile?.legalName || '';
     const phone = c.phone || profile?.phone || '';
     const country = c.countryName || profile?.country || '';
+    const address = c.address || profile?.address || '';
+    const nationalIdNumber = c.nationalIdNumber || profile?.nationalIdNumber || '';
     const contactEmail = profile?.contactEmail || c.email;
 
     return {
       'S.No.': idx + 1,
       'Contract Ref No': c.contractRefNo || '',
       'Contract Status': formatStatusReadable(c.status),
-      'Name (As Per Legal Documents)': legalName,
+      'Name (As Per National ID Proof)': legalName,
+      'National ID Number': nationalIdNumber,
       'Phone Number': phone,
       Country: country,
       'Contact Email ID': contactEmail,
       'Verified Login Email': c.email,
       'Jurisdiction Regime':
         c.countryType === 'india' ? 'India (Domestic)' : 'International (Cross-Border)',
-      'Residential Address': c.address || '',
+      'Complete Address (As Per National ID)': address,
       'Preferred Payment Method': c.paymentMethod || 'PayPal',
       'Google Business Profile': c.gbpBusinessName || '',
       'Training Deadline': c.trainingDeadline || '',
@@ -265,7 +268,7 @@ export function exportContractsToExcel(params: {
   );
   XLSX.utils.book_append_sheet(workbook, contractsSheet, 'Sales Contracts');
 
-  // Sheet 2: All First-Login User Profiles (Legal Name, Phone, Country, Email)
+  // Sheet 2: All First-Login User Profiles (Legal Name, National ID, Phone, Country, Address, Email)
   const profileRows: Array<Record<string, string | number>> = userProfiles.map((p, idx) => {
     const emailKey = p.email.toLowerCase();
     const team = teamByEmail.get(emailKey);
@@ -277,9 +280,11 @@ export function exportContractsToExcel(params: {
 
     return {
       'S.No.': idx + 1,
-      'Name (As Per Legal Documents)': p.legalName || p.displayName || '',
+      'Name (As Per National ID Proof)': p.legalName || p.displayName || '',
+      'National ID Number': p.nationalIdNumber || matchedContract?.nationalIdNumber || '',
       'Phone Number': p.phone || '',
       Country: p.country || '',
+      'Complete Address (As Per National ID)': p.address || matchedContract?.address || '',
       'Contact Email ID': p.contactEmail || p.email,
       'Verified Login Email': p.email,
       'Assigned Windows': windows.join(', ') || 'Pending / Direct',

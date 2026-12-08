@@ -1,63 +1,18 @@
 import { Timestamp } from 'firebase/firestore';
 import { jsPDF } from 'jspdf';
-import { RAC_FORGE_LOGO_PATH } from '../components/BrandMark';
 import type { ContractCountryType, SalesContractRecord } from '../types';
+import { RACFORGE_LOGO_URL } from './brandedEmailTemplate';
 import { getContractClausesForCountry } from './contractTerms';
+import {
+  AUTHORIZED_SIGNATORY_NAME,
+  COMPANY_LEGAL_NAME,
+  loadAuthorizedSignatureForPdf,
+  loadOfficialStampForPdf,
+  loadRacForgeLogoForPdf,
+} from './officialAssets';
 
 export const RAC_FORGE_WEBSITE_URL = 'https://www.racforge.com';
 export const RAC_FORGE_PORTAL_URL = 'https://training.racforge.com';
-
-interface LoadedLogoAsset {
-  dataUrl: string;
-  width: number;
-  height: number;
-}
-
-let cachedLogoPromise: Promise<LoadedLogoAsset | null> | null = null;
-
-function loadRacForgeLogoAsset(): Promise<LoadedLogoAsset | null> {
-  if (cachedLogoPromise) return cachedLogoPromise;
-
-  cachedLogoPromise = new Promise((resolve) => {
-    if (typeof window === 'undefined' || typeof Image === 'undefined') {
-      resolve(null);
-      return;
-    }
-
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      try {
-        const maxDim = 240;
-        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-        const w = Math.max(1, Math.round((img.naturalWidth || 120) * scale));
-        const h = Math.max(1, Math.round((img.naturalHeight || 120) * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(null);
-          return;
-        }
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve({
-          dataUrl: canvas.toDataURL('image/jpeg', 0.92),
-          width: w,
-          height: h,
-        });
-      } catch {
-        resolve(null);
-      }
-    };
-    img.onerror = () => resolve(null);
-    img.src = RAC_FORGE_LOGO_PATH;
-  });
-
-  return cachedLogoPromise;
-}
 
 function createSampleProfilePhotoDataUrl(initials: string): string {
   if (typeof document === 'undefined') return '';
@@ -67,11 +22,9 @@ function createSampleProfilePhotoDataUrl(initials: string): string {
   const ctx = canvas.getContext('2d');
   if (!ctx) return '';
 
-  // Clean corporate portrait placeholder
   ctx.fillStyle = '#E2E8F0';
   ctx.fillRect(0, 0, 240, 240);
 
-  // Subtle navy header band
   ctx.fillStyle = '#0D2C45';
   ctx.beginPath();
   ctx.arc(120, 92, 42, 0, Math.PI * 2);
@@ -101,7 +54,6 @@ function createSampleSignatureDataUrl(name: string): string {
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, 480, 160);
 
-  // Subtle signature baseline
   ctx.strokeStyle = '#CBD5E1';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -109,14 +61,12 @@ function createSampleSignatureDataUrl(name: string): string {
   ctx.lineTo(448, 124);
   ctx.stroke();
 
-  // Cursive-style sample signature stroke
   ctx.fillStyle = '#0D2C45';
   ctx.font = 'italic 44px Georgia, serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(name, 240, 74);
 
-  // Decorative pen flourish underline
   ctx.strokeStyle = '#1F6E82';
   ctx.lineWidth = 2.2;
   ctx.beginPath();
@@ -147,6 +97,7 @@ export function createSampleSalesContract(countryType: ContractCountryType): Sal
     address: isIndia
       ? '402, Sector 45, Gurugram, Haryana 122003, India'
       : '24 Bishopsgate, London EC2N 4BQ, United Kingdom',
+    nationalIdNumber: isIndia ? 'ABCDE1234F' : 'UK-987654321',
     paymentMethod: isIndia
       ? 'PayPal (arjun.mehta.sample@gmail.com)'
       : 'PayPal (elena.brooks.sample@gmail.com)',
@@ -184,7 +135,12 @@ async function buildSignedContractPdfDoc(
   contract: SalesContractRecord,
   options?: { isSample?: boolean },
 ): Promise<jsPDF> {
-  const logo = await loadRacForgeLogoAsset();
+  const [logo, officialStamp, authorizedSig] = await Promise.all([
+    loadRacForgeLogoForPdf(RACFORGE_LOGO_URL),
+    loadOfficialStampForPdf(),
+    loadAuthorizedSignatureForPdf(),
+  ]);
+
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
@@ -213,7 +169,7 @@ async function buildSignedContractPdfDoc(
       doc.setDrawColor(226, 232, 240);
       doc.setFillColor(255, 255, 255);
       doc.roundedRect(marginX, headerTopY, boxSize, boxSize, 2, 2, 'FD');
-      doc.addImage(logo.dataUrl, 'JPEG', offsetX, offsetY, drawW, drawH);
+      doc.addImage(logo.dataUrl, 'PNG', offsetX, offsetY, drawW, drawH);
       textStartX = marginX + boxSize + 4.5;
     } catch {
       textStartX = marginX;
@@ -223,7 +179,7 @@ async function buildSignedContractPdfDoc(
   doc.setTextColor(13, 44, 69);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(14.5);
-  doc.text('RAC FORGE PVT. LTD.', textStartX, headerTopY + 5.2);
+  doc.text('RAC FORGE PRIVATE LIMITED', textStartX, headerTopY + 5.2);
 
   doc.setTextColor(31, 110, 130);
   doc.setFont('helvetica', 'bold');
@@ -319,13 +275,16 @@ async function buildSignedContractPdfDoc(
   const ensureSpace = (neededMm: number) => {
     if (y + neededMm > pageHeight - 19) {
       doc.addPage();
-      // Subtle continuation letterhead strip on subsequent pages
       doc.setFillColor(13, 44, 69);
       doc.rect(0, 0, pageWidth, 2.0, 'F');
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8);
       doc.setTextColor(13, 44, 69);
-      doc.text('RAC FORGE PVT. LTD. — INDEPENDENT SALES CONTRACTOR AGREEMENT', marginX, 9.5);
+      doc.text(
+        'RAC FORGE PRIVATE LIMITED — INDEPENDENT SALES CONTRACTOR AGREEMENT',
+        marginX,
+        9.5,
+      );
       doc.setFont('helvetica', 'normal');
       doc.setTextColor(100, 116, 139);
       doc.text(`Ref: ${contract.contractRefNo || '—'}`, pageWidth - marginX, 9.5, {
@@ -354,7 +313,6 @@ async function buildSignedContractPdfDoc(
   const photoY = y;
   const detailsWidth = contentWidth - photoSize - 6;
 
-  // Render Profile Photo if present
   if (contract.profilePhotoDataUrl) {
     try {
       const imgType = contract.profilePhotoDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
@@ -376,6 +334,7 @@ async function buildSignedContractPdfDoc(
     ['Full Legal Name', contract.fullName || '—'],
     ['Verified Email (Gmail)', contract.email],
     ['Phone Number', contract.phone || '—'],
+    ['National ID Number', contract.nationalIdNumber || '—'],
     [
       'Country & Regime',
       `${contract.countryName || '—'} (${
@@ -384,11 +343,11 @@ async function buildSignedContractPdfDoc(
           : 'International Cross-Border Agreement'
       })`,
     ],
-    ['Residential Address', contract.address || '—'],
+    ['Address (As Per ID)', contract.address || '—'],
     ['Preferred Payment Method', contract.paymentMethod || 'PayPal'],
     [
       'Google Business Profile',
-      contract.gbpBusinessName || 'In partnership with RAC Forge Pvt. Ltd.',
+      contract.gbpBusinessName || 'In partnership with RAC Forge Private Limited',
     ],
     ['Training Deadline', contract.trainingDeadline || 'As per portal onboarding schedule'],
     ['Company Website', RAC_FORGE_WEBSITE_URL],
@@ -432,7 +391,7 @@ async function buildSignedContractPdfDoc(
   doc.setFontSize(8.2);
   doc.setTextColor(71, 85, 105);
   const introText = doc.splitTextToSize(
-    `This Independent Sales Contractor Agreement is entered into between RAC Forge Pvt. Ltd. (${RAC_FORGE_WEBSITE_URL}) ("Company") and ${contract.fullName} ("Contractor"). Each clause below was individually read and affirmed by the Contractor prior to digital signature submission.`,
+    `This Independent Sales Contractor Agreement is entered into between ${COMPANY_LEGAL_NAME} (${RAC_FORGE_WEBSITE_URL}) ("Company") and ${contract.fullName} ("Contractor"). Each clause below was individually read and affirmed by the Contractor prior to digital signature submission.`,
     contentWidth,
   );
   doc.text(introText, marginX, y);
@@ -469,20 +428,20 @@ async function buildSignedContractPdfDoc(
     y += bodyLines.length * 3.7 + 3.8;
   });
 
-  // Section 3: Execution Signatures & Admin Approval
-  ensureSpace(64);
+  // Section 3: Digital Execution, Atul Sharma Sankhyayan Signature & Officially Verified Seal
+  ensureSpace(72);
   y += 2;
   doc.setTextColor(13, 44, 69);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10.5);
-  doc.text('3. DIGITAL EXECUTION & ADMINISTRATOR APPROVAL', marginX, y);
+  doc.text('3. DIGITAL EXECUTION & AUTHORIZED COMPANY SIGNATORY', marginX, y);
   y += 2.8;
   doc.setDrawColor(203, 213, 225);
   doc.line(marginX, y, pageWidth - marginX, y);
   y += 5.8;
 
   const boxWidth = (contentWidth - 8) / 2;
-  const boxHeight = 49;
+  const boxHeight = 58;
   const leftX = marginX;
   const rightX = marginX + boxWidth + 8;
 
@@ -500,21 +459,25 @@ async function buildSignedContractPdfDoc(
     try {
       const sigType = contract.signatureDataUrl.includes('image/png') ? 'PNG' : 'JPEG';
       doc.setFillColor(255, 255, 255);
-      doc.rect(leftX + 4, y + 9, boxWidth - 8, 19, 'F');
-      doc.addImage(contract.signatureDataUrl, sigType, leftX + 6, y + 10, boxWidth - 12, 17);
+      doc.rect(leftX + 4, y + 9, boxWidth - 8, 20, 'F');
+      doc.addImage(contract.signatureDataUrl, sigType, leftX + 6, y + 10, boxWidth - 12, 18);
     } catch {
       // Ignore image failure
     }
   }
 
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.8);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`Signed By: ${contract.fullName || contract.email}`, leftX + 4, y + 35);
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.7);
+  doc.setFontSize(7.5);
   doc.setTextColor(51, 65, 85);
-  doc.text(`Signed By: ${contract.fullName || contract.email}`, leftX + 4, y + 34);
-  doc.text(`Email: ${contract.email}`, leftX + 4, y + 38.5);
-  doc.text(`Submitted: ${formatTimestampForPdf(contract.submittedAt)}`, leftX + 4, y + 43);
+  doc.text(`Email: ${contract.email}`, leftX + 4, y + 39.8);
+  doc.text(`National ID: ${contract.nationalIdNumber || '—'}`, leftX + 4, y + 44.5);
+  doc.text(`Submitted: ${formatTimestampForPdf(contract.submittedAt)}`, leftX + 4, y + 49.2);
 
-  // Right Box: RAC Forge Admin Approval
+  // Right Box: For RAC Forge Private Limited (Atul Sharma Sankhyayan + Official Verified Seal)
   doc.setDrawColor(203, 213, 225);
   doc.setFillColor(248, 250, 252);
   doc.rect(rightX, y, boxWidth, boxHeight, 'FD');
@@ -522,27 +485,84 @@ async function buildSignedContractPdfDoc(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8.3);
   doc.setTextColor(13, 44, 69);
-  doc.text('FOR RAC FORGE PVT. LTD. (APPROVAL)', rightX + 4, y + 6);
+  doc.text('FOR RAC FORGE PRIVATE LIMITED', rightX + 4, y + 6);
+
+  // Signature box on left-top inside Right Execution Card
+  const sigBoxW = boxWidth - 31;
+  doc.setFillColor(255, 255, 255);
+  doc.rect(rightX + 4, y + 9, sigBoxW, 18, 'F');
+  if (authorizedSig) {
+    try {
+      const sigMaxW = sigBoxW - 4;
+      const sigMaxH = 15.5;
+      const ratio = authorizedSig.width / Math.max(1, authorizedSig.height);
+      let drawW = sigMaxW;
+      let drawH = drawW / ratio;
+      if (drawH > sigMaxH) {
+        drawH = sigMaxH;
+        drawW = drawH * ratio;
+      }
+      const sigX = rightX + 4 + (sigBoxW - drawW) / 2;
+      const sigY = y + 9 + (18 - drawH) / 2;
+      doc.addImage(authorizedSig.dataUrl, 'PNG', sigX, sigY, drawW, drawH);
+    } catch {
+      // Fallback text
+    }
+  } else {
+    doc.setFont('times', 'italic');
+    doc.setFontSize(12);
+    doc.setTextColor(13, 44, 69);
+    doc.text(AUTHORIZED_SIGNATORY_NAME, rightX + 4 + sigBoxW / 2, y + 19, { align: 'center' });
+  }
+
+  // Official Verified Stamp on right edge inside Right Execution Card
+  if (officialStamp) {
+    try {
+      const stampDim = 22.5;
+      doc.addImage(
+        officialStamp.dataUrl,
+        'PNG',
+        rightX + boxWidth - stampDim - 3.5,
+        y + 7.5,
+        stampDim,
+        stampDim,
+      );
+    } catch {
+      // Skip stamp if decode fails
+    }
+  }
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9.8);
+  doc.setFontSize(8);
+  doc.setTextColor(13, 44, 69);
+  doc.text(AUTHORIZED_SIGNATORY_NAME, rightX + 4, y + 32.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.3);
+  doc.setTextColor(51, 65, 85);
+  doc.text(`Authorized Signatory · ${COMPANY_LEGAL_NAME}`, rightX + 4, y + 37);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.6);
   if (contract.status === 'approved') {
     doc.setTextColor(21, 128, 61);
-    doc.text('APPROVED & EXECUTED', rightX + 4, y + 16);
+    doc.text('STATUS: APPROVED & EXECUTED', rightX + 4, y + 42);
   } else {
     doc.setTextColor(180, 83, 9);
-    doc.text(contract.status.toUpperCase(), rightX + 4, y + 16);
+    doc.text(`STATUS: ${contract.status.toUpperCase()}`, rightX + 4, y + 42);
   }
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.7);
-  doc.setTextColor(51, 65, 85);
-  doc.text(`Authorized By: ${contract.reviewedBy || 'Pending Admin Approval'}`, rightX + 4, y + 24);
-  doc.text(`Approved On: ${formatTimestampForPdf(contract.reviewedAt)}`, rightX + 4, y + 28.5);
-  doc.text(`Reference No: ${contract.contractRefNo || '—'}`, rightX + 4, y + 33);
+  doc.setFontSize(7.2);
+  doc.setTextColor(71, 85, 105);
+  doc.text(
+    `Approved: ${formatTimestampForPdf(contract.reviewedAt)} · Ref: ${contract.contractRefNo || '—'}`,
+    rightX + 4,
+    y + 46.8,
+  );
   if (contract.reviewNote) {
     const noteLines = doc.splitTextToSize(`Note: ${contract.reviewNote}`, boxWidth - 8);
-    doc.text(noteLines.slice(0, 2), rightX + 4, y + 38);
+    doc.text(noteLines.slice(0, 2), rightX + 4, y + 51.3);
   }
 
   // Footers with RAC Forge Link & Page Numbers on all pages
@@ -555,7 +575,7 @@ async function buildSignedContractPdfDoc(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.4);
     doc.setTextColor(100, 116, 139);
-    const footerPrefix = 'RAC Forge Pvt. Ltd. · ';
+    const footerPrefix = `${COMPANY_LEGAL_NAME} · `;
     doc.text(footerPrefix, marginX, pageHeight - 8.5);
     const prefixW = doc.getTextWidth(footerPrefix);
 

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Award,
+  Camera,
   CheckCircle2,
   Clock,
   Download,
@@ -16,12 +17,15 @@ import {
   MessageSquareText,
   Play,
   RotateCcw,
+  ShieldAlert,
+  VideoOff,
   Volume2,
   X,
 } from 'lucide-react';
 import {
   getVideoOrderForTrack,
   normalizeEmail,
+  recordProctoringLog,
   recordVideoOpen,
   recordWatchHeartbeat,
   sortTrainingVideosForTrack,
@@ -36,6 +40,8 @@ import {
 } from '../services/mailNotificationService';
 import type {
   AccessRequestRecord,
+  ProctoringCameraStatus,
+  ProctoringEventType,
   SalesContractRecord,
   SalesContractStatus,
   TeamAccessRecord,
@@ -44,11 +50,13 @@ import type {
   UserProfileRecord,
   UserVideoProgress,
 } from '../types';
-import { DEFAULT_COURSE_CERTIFICATE_TITLE } from '../utils/brandedEmailTemplate';
 import {
   buildCertificateId,
+  CERTIFICATE_ROLE_CONFIG,
   downloadTrainingCertificatePdf,
   formatCertificateDate,
+  openPrintableTrainingCertificatePdf,
+  resolveCertificateRoleKey,
 } from '../utils/certificatePdfGenerator';
 import { getDriveAutoplayPreviewUrl, resolvePdfActionUrls } from '../utils/drive';
 import {
@@ -117,9 +125,30 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const [completionModalOpen, setCompletionModalOpen] = useState<boolean>(false);
   const [completionModalSource, setCompletionModalSource] = useState<'quiz' | 'video'>('quiz');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [quizPrivacyShield, setQuizPrivacyShield] = useState<boolean>(false);
+  const [cheatWarning, setCheatWarning] = useState<string | null>(null);
+  const [detectionPopup, setDetectionPopup] = useState<{
+    eventLabel: string;
+    message: string;
+    severity: 'warning' | 'critical';
+    requiresCameraRetry?: boolean;
+  } | null>(null);
+  const [cameraUiState, setCameraUiState] = useState<
+    'idle' | 'requesting' | 'active' | 'denied' | 'unavailable' | 'revoked'
+  >('idle');
+  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [cameraRetryNonce, setCameraRetryNonce] = useState<number>(0);
 
   const mainStageRef = useRef<HTMLDivElement | null>(null);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
+  const proctorVideoRef = useRef<HTMLVideoElement | null>(null);
+  const warningTimerRef = useRef<number | null>(null);
+  const lastLoggedEventAtRef = useRef<Record<string, number>>({});
+  const lastFocusSwitchAtRef = useRef<number>(0);
+  const occlusionStrikesRef = useRef<number>(0);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const cameraUiStateRef = useRef(cameraUiState);
+  cameraUiStateRef.current = cameraUiState;
 
   useEffect(() => {
     const interval = window.setInterval(() => setNowMs(Date.now()), 60000);
@@ -325,6 +354,506 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     };
   }, [activeVideo, unlockedMap, user, viewStage]);
 
+  const isQuizProtected = Boolean(
+    !isAdmin &&
+      viewStage === 'quiz' &&
+      activeVideo &&
+      activeVideo.questions.length > 0 &&
+      (!quizResult || !quizResult.passed),
+  );
+
+  const toFirestoreCameraStatus = (
+    state: 'idle' | 'requesting' | 'active' | 'denied' | 'unavailable' | 'revoked',
+  ): ProctoringCameraStatus => {
+    if (state === 'idle' || state === 'requesting') return 'not_started';
+    return state;
+  };
+
+  // Emit a proctoring / anti-cheat event to Firestore (debounced) and show learner alert popup
+  const triggerIntegrityDetection = (params: {
+    eventType: ProctoringEventType;
+    eventLabel: string;
+    message: string;
+    details?: string;
+    severity?: 'warning' | 'critical';
+    triggerShield?: boolean;
+    requiresCameraRetry?: boolean;
+    cooldownMs?: number;
+    cameraStatusOverride?: ProctoringCameraStatus;
+  }) => {
+    const cooldown = params.cooldownMs ?? 2500;
+    const videoKey = activeVideo?.id ?? 'global';
+    const throttleKey = `${params.eventType}::${videoKey}`;
+    const now = Date.now();
+    const prevTime = lastLoggedEventAtRef.current[throttleKey] ?? 0;
+
+    if (params.triggerShield && isQuizProtected) {
+      setQuizPrivacyShield(true);
+    }
+
+    setCheatWarning(`${params.eventLabel} — logged for administrator review.`);
+    if (warningTimerRef.current) {
+      window.clearTimeout(warningTimerRef.current);
+    }
+    warningTimerRef.current = window.setTimeout(() => {
+      setCheatWarning(null);
+    }, 4000);
+
+    setDetectionPopup({
+      eventLabel: params.eventLabel,
+      message: params.message,
+      severity: params.severity ?? 'warning',
+      requiresCameraRetry: params.requiresCameraRetry,
+    });
+
+    if (activeVideo && now - prevTime >= cooldown) {
+      lastLoggedEventAtRef.current[throttleKey] = now;
+      void recordProctoringLog({
+        user,
+        userName: learnerDisplayName,
+        video: activeVideo,
+        stage: viewStage,
+        eventType: params.eventType,
+        eventLabel: params.eventLabel,
+        details: params.details ?? params.message,
+        cameraStatus: params.cameraStatusOverride ?? toFirestoreCameraStatus(cameraUiStateRef.current),
+      });
+    }
+  };
+
+  // Keep a live ref to triggerIntegrityDetection so long-lived event listeners read fresh state
+  const triggerIntegrityRef = useRef(triggerIntegrityDetection);
+  triggerIntegrityRef.current = triggerIntegrityDetection;
+
+  // Clear quiz privacy shield & detection popup when leaving quiz or completing it
+  useEffect(() => {
+    if (!isQuizProtected) {
+      setQuizPrivacyShield(false);
+    }
+  }, [isQuizProtected, activeVideo?.id]);
+
+  // Quiz webcam proctoring lifecycle: request camera during quiz for learners, stop cleanly when done
+  useEffect(() => {
+    if (!isQuizProtected || !activeVideo) {
+      if (cameraStreamRef.current) {
+        cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+        cameraStreamRef.current = null;
+      }
+      setCameraStream(null);
+      setCameraUiState('idle');
+      occlusionStrikesRef.current = 0;
+      return;
+    }
+
+    let cancelled = false;
+    occlusionStrikesRef.current = 0;
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      setCameraUiState('unavailable');
+      triggerIntegrityRef.current({
+        eventType: 'camera_unavailable',
+        eventLabel: 'No Camera Detected',
+        message:
+          'Camera proctoring is enabled for assessments, but no compatible camera API was found on this browser. This session has been logged for administrator review.',
+        details: 'navigator.mediaDevices.getUserMedia unavailable in browser.',
+        severity: 'warning',
+        cooldownMs: 30000,
+        cameraStatusOverride: 'unavailable',
+      });
+      return;
+    }
+
+    setCameraUiState('requesting');
+
+    navigator.mediaDevices
+      .getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      })
+      .then((stream) => {
+        if (cancelled) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        if (cameraStreamRef.current) {
+          cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+        }
+        cameraStreamRef.current = stream;
+        setCameraStream(stream);
+        setCameraUiState('active');
+
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack) {
+          videoTrack.onended = () => {
+            if (cancelled) return;
+            setCameraUiState('revoked');
+            setCameraStream(null);
+            cameraStreamRef.current = null;
+            triggerIntegrityRef.current({
+              eventType: 'camera_revoked',
+              eventLabel: 'Camera Feed Stopped / Disconnected',
+              message:
+                'Your webcam feed was stopped or disconnected during the quiz. Re-enable camera access to continue the assessment. This event has been logged for administrator review.',
+              details: 'Active webcam track ended mid-assessment.',
+              severity: 'critical',
+              triggerShield: true,
+              requiresCameraRetry: true,
+              cooldownMs: 3000,
+              cameraStatusOverride: 'revoked',
+            });
+          };
+        }
+
+        void recordProctoringLog({
+          user,
+          userName: learnerDisplayName,
+          video: activeVideo,
+          stage: 'quiz',
+          eventType: 'camera_granted',
+          eventLabel: 'Camera Proctoring Started',
+          details: videoTrack?.label
+            ? `Webcam active: ${videoTrack.label.slice(0, 120)}`
+            : 'Webcam stream active for assessment.',
+          cameraStatus: 'active',
+        });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const errName = err instanceof DOMException ? err.name : '';
+        const errMsg = err instanceof Error ? err.message : 'Camera access failed.';
+        const isHardwareMissing =
+          errName === 'NotFoundError' ||
+          errName === 'DevicesNotFoundError' ||
+          errName === 'OverconstrainedError';
+
+        if (isHardwareMissing) {
+          setCameraUiState('unavailable');
+          triggerIntegrityRef.current({
+            eventType: 'camera_unavailable',
+            eventLabel: 'No Camera Hardware Detected',
+            message:
+              'No webcam hardware was detected on this device. You may continue the assessment, and this event has been logged for administrator review.',
+            details: `${errName || 'Unavailable'}: ${errMsg}`,
+            severity: 'warning',
+            cooldownMs: 30000,
+            cameraStatusOverride: 'unavailable',
+          });
+        } else {
+          setCameraUiState('denied');
+          triggerIntegrityRef.current({
+            eventType: 'camera_denied',
+            eventLabel: 'Camera Access Denied',
+            message:
+              'Camera access is required while appearing for this assessment. Please allow camera permission in your browser to unlock the questions. This attempt has been logged for administrator review.',
+            details: `${errName || 'PermissionDenied'}: ${errMsg}`,
+            severity: 'critical',
+            triggerShield: true,
+            requiresCameraRetry: true,
+            cooldownMs: 3000,
+            cameraStatusOverride: 'denied',
+          });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (cameraStreamRef.current) {
+        cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+        cameraStreamRef.current = null;
+      }
+    };
+  }, [isQuizProtected, activeVideo?.id, cameraRetryNonce, user, learnerDisplayName]);
+
+  // Attach active webcam stream to the live preview <video> element
+  useEffect(() => {
+    const el = proctorVideoRef.current;
+    if (!el) return;
+    if (cameraStream && isQuizProtected) {
+      el.srcObject = cameraStream;
+      void el.play().catch(() => {
+        // Ignore muted inline autoplay promise rejection
+      });
+    } else {
+      el.srcObject = null;
+    }
+  }, [cameraStream, isQuizProtected]);
+
+  // Periodic camera occlusion check (detects covered lens or completely black feed during quiz)
+  useEffect(() => {
+    if (!isQuizProtected || cameraUiState !== 'active' || !cameraStream) {
+      occlusionStrikesRef.current = 0;
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const timer = window.setInterval(() => {
+      const vid = proctorVideoRef.current;
+      if (!vid || vid.readyState < 2 || vid.videoWidth === 0) return;
+      try {
+        ctx.drawImage(vid, 0, 0, 16, 16);
+        const pixels = ctx.getImageData(0, 0, 16, 16).data;
+        let maxLuma = 0;
+        let sum = 0;
+        let sumSq = 0;
+        const count = 16 * 16;
+        for (let i = 0; i < pixels.length; i += 4) {
+          const luma = 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+          if (luma > maxLuma) maxLuma = luma;
+          sum += luma;
+          sumSq += luma * luma;
+        }
+        const mean = sum / count;
+        const variance = sumSq / count - mean * mean;
+        if (maxLuma < 10 && variance < 2) {
+          occlusionStrikesRef.current += 1;
+          if (occlusionStrikesRef.current >= 2) {
+            occlusionStrikesRef.current = 0;
+            triggerIntegrityRef.current({
+              eventType: 'camera_occluded',
+              eventLabel: 'Camera Lens Covered / Obstructed',
+              message:
+                'Your webcam feed appears completely dark or obstructed. Keep your camera uncovered and clearly visible while completing the assessment. This event has been logged for administrator review.',
+              details: 'Camera frame brightness near zero across consecutive samples.',
+              severity: 'critical',
+              cooldownMs: 15000,
+              cameraStatusOverride: 'active',
+            });
+          }
+        } else {
+          occlusionStrikesRef.current = 0;
+        }
+      } catch {
+        // Ignore transient canvas read error
+      }
+    }, 3500);
+
+    return () => window.clearInterval(timer);
+  }, [isQuizProtected, cameraUiState, cameraStream]);
+
+  // Anti-cheating guard for learners: disables & logs copy/cut/paste/contextmenu/print/DevTools/screenshots
+  // and logs tab switches & window focus loss while displaying a detection popup modal.
+  useEffect(() => {
+    if (isAdmin) return;
+
+    const handleCopy = (e: Event) => {
+      e.preventDefault();
+      triggerIntegrityRef.current({
+        eventType: 'copy_attempt',
+        eventLabel: 'Copy Attempt Detected',
+        message:
+          'Copying text from the training portal or quiz is prohibited. This attempt has been logged for administrator review.',
+        details: `Copy attempt blocked during ${viewStage} stage.`,
+        severity: 'warning',
+      });
+    };
+
+    const handleCut = (e: Event) => {
+      e.preventDefault();
+      triggerIntegrityRef.current({
+        eventType: 'cut_attempt',
+        eventLabel: 'Cut Attempt Detected',
+        message:
+          'Cutting content from the training portal or quiz is prohibited. This attempt has been logged for administrator review.',
+        details: `Cut attempt blocked during ${viewStage} stage.`,
+        severity: 'warning',
+      });
+    };
+
+    const handlePaste = (e: Event) => {
+      e.preventDefault();
+      triggerIntegrityRef.current({
+        eventType: 'paste_attempt',
+        eventLabel: 'Paste Attempt Detected',
+        message:
+          'Pasting external content during training or assessments is prohibited. This attempt has been logged for administrator review.',
+        details: `Paste attempt blocked during ${viewStage} stage.`,
+        severity: 'warning',
+      });
+    };
+
+    const handleContextMenu = (e: Event) => {
+      e.preventDefault();
+      triggerIntegrityRef.current({
+        eventType: 'context_menu',
+        eventLabel: 'Right-Click / Context Menu Detected',
+        message:
+          'Right-clicking and context menus are disabled during training & assessments. This attempt has been logged for administrator review.',
+        details: `Context menu blocked during ${viewStage} stage.`,
+        severity: 'warning',
+      });
+    };
+
+    const handleDragStart = (e: Event) => {
+      e.preventDefault();
+    };
+
+    const handleBeforePrint = () => {
+      triggerIntegrityRef.current({
+        eventType: 'print_attempt',
+        eventLabel: 'Print Attempt Detected',
+        message:
+          'Printing training or assessment pages is not permitted. This attempt has been logged for administrator review.',
+        details: `Browser print attempt detected during ${viewStage} stage.`,
+        severity: 'critical',
+        triggerShield: true,
+      });
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      const isPrintScreen = e.key === 'PrintScreen' || e.code === 'PrintScreen';
+      const isScreenshotShortcut =
+        isPrintScreen ||
+        (e.metaKey && e.shiftKey && ['3', '4', '5', 's'].includes(key)) ||
+        (e.ctrlKey && e.shiftKey && ['3', '4', '5', 's'].includes(key));
+      const isPrintShortcut = mod && key === 'p';
+      const isDevToolsShortcut =
+        e.key === 'F12' || (mod && e.shiftKey && ['i', 'j', 'c'].includes(key));
+      const isCopyKey = mod && key === 'c';
+      const isPasteKey = mod && key === 'v';
+      const isCutKey = mod && key === 'x';
+      const isOtherBlockedShortcut = mod && ['a', 's', 'u'].includes(key);
+
+      if (
+        !isScreenshotShortcut &&
+        !isPrintShortcut &&
+        !isDevToolsShortcut &&
+        !isCopyKey &&
+        !isPasteKey &&
+        !isCutKey &&
+        !isOtherBlockedShortcut
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (isScreenshotShortcut) {
+        triggerIntegrityRef.current({
+          eventType: 'screenshot_shortcut',
+          eventLabel: 'Screenshot / Capture Shortcut Detected',
+          message:
+            'A screenshot or screen-capture shortcut was detected and blocked. This attempt has been logged for administrator review.',
+          details: `Shortcut pressed (${e.code || e.key}) during ${viewStage} stage.`,
+          severity: 'critical',
+          triggerShield: true,
+        });
+      } else if (isPrintShortcut) {
+        triggerIntegrityRef.current({
+          eventType: 'print_attempt',
+          eventLabel: 'Print Shortcut Detected',
+          message:
+            'Printing or saving assessments as PDF is disabled. This attempt has been logged for administrator review.',
+          details: `Print shortcut blocked during ${viewStage} stage.`,
+          severity: 'critical',
+          triggerShield: true,
+        });
+      } else if (isDevToolsShortcut) {
+        triggerIntegrityRef.current({
+          eventType: 'devtools_shortcut',
+          eventLabel: 'Developer Tools Shortcut Detected',
+          message:
+            'Developer console shortcuts are disabled during training & assessments. This attempt has been logged for administrator review.',
+          details: `DevTools key (${e.key}) blocked during ${viewStage} stage.`,
+          severity: 'critical',
+          triggerShield: true,
+        });
+      } else if (isPasteKey) {
+        triggerIntegrityRef.current({
+          eventType: 'paste_attempt',
+          eventLabel: 'Paste Shortcut Detected',
+          message:
+            'Pasting is disabled during training & assessments. This attempt has been logged for administrator review.',
+          details: `Paste shortcut blocked during ${viewStage} stage.`,
+          severity: 'warning',
+        });
+      } else if (isCutKey) {
+        triggerIntegrityRef.current({
+          eventType: 'cut_attempt',
+          eventLabel: 'Cut Shortcut Detected',
+          message:
+            'Cutting content is disabled during training & assessments. This attempt has been logged for administrator review.',
+          details: `Cut shortcut blocked during ${viewStage} stage.`,
+          severity: 'warning',
+        });
+      } else {
+        triggerIntegrityRef.current({
+          eventType: 'copy_attempt',
+          eventLabel: 'Copy / Select Shortcut Detected',
+          message:
+            'Copying, selecting all, or saving page content is disabled during training & assessments. This attempt has been logged for administrator review.',
+          details: `Blocked shortcut (${mod ? 'Ctrl/Cmd+' : ''}${key}) during ${viewStage} stage.`,
+          severity: 'warning',
+        });
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden && isQuizProtected) {
+        lastFocusSwitchAtRef.current = Date.now();
+        triggerIntegrityRef.current({
+          eventType: 'tab_switch',
+          eventLabel: 'Screen / Tab Switch Detected',
+          message:
+            'You switched away from the quiz tab or minimized the assessment screen. Your quiz has been paused and this event has been logged for administrator review.',
+          details: 'Browser visibilityState changed to hidden during active quiz.',
+          severity: 'critical',
+          triggerShield: true,
+        });
+      }
+    };
+
+    const handleWindowBlur = () => {
+      if (!isQuizProtected) return;
+      const now = Date.now();
+      // Delay slightly so if visibilitychange also fired ('tab_switch'), we don't duplicate
+      window.setTimeout(() => {
+        if (document.hidden || now - lastFocusSwitchAtRef.current < 1000) return;
+        lastFocusSwitchAtRef.current = Date.now();
+        triggerIntegrityRef.current({
+          eventType: 'window_blur',
+          eventLabel: 'Screen Focus Lost (Window Switch)',
+          message:
+            'Focus moved outside the assessment window (e.g., switching applications or split screen). Keep only this assessment open. This event has been logged for administrator review.',
+          details: 'Window lost keyboard/screen focus during active quiz.',
+          severity: 'critical',
+          triggerShield: true,
+        });
+      }, 150);
+    };
+
+    document.addEventListener('copy', handleCopy);
+    document.addEventListener('cut', handleCut);
+    document.addEventListener('paste', handlePaste);
+    document.addEventListener('contextmenu', handleContextMenu);
+    document.addEventListener('dragstart', handleDragStart);
+    window.addEventListener('beforeprint', handleBeforePrint);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      document.removeEventListener('copy', handleCopy);
+      document.removeEventListener('cut', handleCut);
+      document.removeEventListener('paste', handlePaste);
+      document.removeEventListener('contextmenu', handleContextMenu);
+      document.removeEventListener('dragstart', handleDragStart);
+      window.removeEventListener('beforeprint', handleBeforePrint);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (warningTimerRef.current) {
+        window.clearTimeout(warningTimerRef.current);
+      }
+    };
+  }, [isAdmin, isQuizProtected, viewStage]);
+
   const preVideos = useMemo(
     () => trackVideos.filter((v) => v.onboardingStage === 'pre_onboarding'),
     [trackVideos],
@@ -367,13 +896,18 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       ? activeVideo.certificateTrigger
       : null;
 
+  const activeCertificateRoleKey = resolveCertificateRoleKey(track, activeVideo?.audiences);
+  const activeCertificateRoleInfo = CERTIFICATE_ROLE_CONFIG[activeCertificateRoleKey];
+
   const activeCertificateTitle =
     activeCertificateKind === 'preliminary'
-      ? 'Preliminary Training Certificate'
-      : (activeVideo?.certificateCourseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE;
+      ? `Preliminary Training Certificate (${activeCertificateRoleInfo.roleTitle})`
+      : `${(activeVideo?.certificateCourseTitle ?? '').trim() || activeCertificateRoleInfo.defaultCourseTitle} (${activeCertificateRoleInfo.roleTitle})`;
 
   const triggerMilestoneEmails = async (video: TrainingVideo) => {
     const dispatchedLabels: string[] = [];
+    const roleKey = resolveCertificateRoleKey(track, video.audiences);
+    const roleInfo = CERTIFICATE_ROLE_CONFIG[roleKey];
 
     // 1. Check if all pre-onboarding videos in this track are now passed
     if (video.onboardingStage === 'pre_onboarding' && preVideos.length > 0) {
@@ -395,15 +929,16 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
     // 2. Preliminary Training Certificate email
     if (video.certificateTrigger === 'preliminary') {
-      const certId = buildCertificateId(user.uid, video.id, 'preliminary');
+      const certId = buildCertificateId(user.uid, video.id, 'preliminary', roleKey);
       const issueDate = formatCertificateDate();
       const res = await sendLearnerLifecycleEmail({
         eventType: 'preliminary_certificate',
         learnerName: learnerDisplayName,
         certificateId: certId,
         issueDate,
+        roleTitle: roleInfo.roleTitle,
         videoTitle: video.title,
-        dedupeKey: `cert_prelim_${user.uid}_${video.id}`,
+        dedupeKey: `cert_prelim_${user.uid}_${video.id}_${roleKey}`,
       });
       if (res.ok) {
         dispatchedLabels.push('Preliminary Training Certificate email');
@@ -412,18 +947,19 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
     // 3. Course Completion Certificate email
     if (video.certificateTrigger === 'course_completion') {
-      const certId = buildCertificateId(user.uid, video.id, 'course_completion');
+      const certId = buildCertificateId(user.uid, video.id, 'course_completion', roleKey);
       const issueDate = formatCertificateDate();
       const courseTitle =
-        (video.certificateCourseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE;
+        (video.certificateCourseTitle ?? '').trim() || roleInfo.defaultCourseTitle;
       const res = await sendLearnerLifecycleEmail({
         eventType: 'course_completion_certificate',
         learnerName: learnerDisplayName,
         certificateId: certId,
         issueDate,
+        roleTitle: roleInfo.roleTitle,
         courseTitle,
         videoTitle: video.title,
-        dedupeKey: `cert_course_${user.uid}_${video.id}`,
+        dedupeKey: `cert_course_${user.uid}_${video.id}_${roleKey}`,
       });
       if (res.ok) {
         dispatchedLabels.push('Course Completion Certificate email');
@@ -437,26 +973,50 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     }
   };
 
+  const buildActiveCertificateParams = () => {
+    if (!activeVideo || !activeCertificateKind) return null;
+    const issueDate = activeProgress?.completedAt
+      ? formatCertificateDate(activeProgress.completedAt.toDate())
+      : formatCertificateDate();
+    const certificateId = buildCertificateId(
+      user.uid,
+      activeVideo.id,
+      activeCertificateKind,
+      activeCertificateRoleKey,
+    );
+    return {
+      certificateType: activeCertificateKind,
+      roleKey: activeCertificateRoleKey,
+      recipientName: learnerDisplayName,
+      recipientEmail: userEmail,
+      certificateId,
+      issueDate,
+      courseTitle:
+        activeCertificateKind === 'course_completion'
+          ? (activeVideo.certificateCourseTitle ?? '').trim() ||
+            activeCertificateRoleInfo.defaultCourseTitle
+          : undefined,
+      moduleTitle: activeVideo.title,
+    };
+  };
+
   const handleDownloadActiveCertificate = async () => {
-    if (!activeVideo || !activeCertificateKind) return;
+    const certParams = buildActiveCertificateParams();
+    if (!certParams) return;
     setDownloadingCert(true);
     try {
-      const issueDate = activeProgress?.completedAt
-        ? formatCertificateDate(activeProgress.completedAt.toDate())
-        : formatCertificateDate();
-      const certificateId = buildCertificateId(user.uid, activeVideo.id, activeCertificateKind);
-      await downloadTrainingCertificatePdf({
-        certificateType: activeCertificateKind,
-        recipientName: learnerDisplayName,
-        recipientEmail: userEmail,
-        certificateId,
-        issueDate,
-        courseTitle:
-          activeCertificateKind === 'course_completion'
-            ? (activeVideo.certificateCourseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE
-            : undefined,
-        moduleTitle: activeVideo.title,
-      });
+      await downloadTrainingCertificatePdf(certParams);
+    } finally {
+      setDownloadingCert(false);
+    }
+  };
+
+  const handlePrintActiveCertificate = async () => {
+    const certParams = buildActiveCertificateParams();
+    if (!certParams) return;
+    setDownloadingCert(true);
+    try {
+      await openPrintableTrainingCertificatePdf(certParams);
     } finally {
       setDownloadingCert(false);
     }
@@ -581,7 +1141,23 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       ];
 
   return (
-    <div className="space-y-6">
+    <div className={`space-y-6 ${!isAdmin ? 'racforge-no-print select-none' : ''}`}>
+      {!isAdmin && cheatWarning && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-amber-950">
+          <span className="inline-flex items-center gap-2 font-medium">
+            <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>{cheatWarning}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setCheatWarning(null)}
+            className="text-amber-800 hover:text-amber-950 font-semibold cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Track Summary Header */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-6">
         <div>
@@ -1229,6 +1805,90 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                   </div>
                 </div>
 
+                {/* Webcam Proctoring Strip during Active Assessment */}
+                {isQuizProtected && (
+                  <div
+                    className={`mb-6 rounded-xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                      cameraUiState === 'active'
+                        ? 'bg-slate-50 border-slate-200'
+                        : cameraUiState === 'denied' || cameraUiState === 'revoked'
+                          ? 'bg-rose-50 border-rose-200'
+                          : 'bg-amber-50 border-amber-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      {cameraUiState === 'active' ? (
+                        <div className="relative w-28 h-20 rounded-lg overflow-hidden bg-slate-900 border border-slate-300 shrink-0">
+                          <video
+                            ref={proctorVideoRef}
+                            autoPlay
+                            playsInline
+                            muted
+                            className="w-full h-full object-cover scale-x-[-1]"
+                          />
+                          <span className="absolute bottom-1 left-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950/75 text-[10px] font-semibold text-emerald-300">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                            <span>LIVE</span>
+                          </span>
+                        </div>
+                      ) : (
+                        <div
+                          className={`w-12 h-12 rounded-lg border flex items-center justify-center shrink-0 ${
+                            cameraUiState === 'denied' || cameraUiState === 'revoked'
+                              ? 'bg-rose-100 border-rose-300 text-rose-700'
+                              : 'bg-amber-100 border-amber-300 text-amber-700'
+                          }`}
+                        >
+                          {cameraUiState === 'requesting' ? (
+                            <Camera className="w-5 h-5 animate-pulse" />
+                          ) : (
+                            <VideoOff className="w-5 h-5" />
+                          )}
+                        </div>
+                      )}
+
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                          <Camera className="w-3.5 h-3.5 text-[#1F6E82] shrink-0" />
+                          <span>
+                            {cameraUiState === 'active'
+                              ? 'Camera Proctoring Active'
+                              : cameraUiState === 'requesting'
+                                ? 'Requesting Camera Access for Assessment...'
+                                : cameraUiState === 'denied'
+                                  ? 'Camera Access Denied — Required to Take Quiz'
+                                  : cameraUiState === 'revoked'
+                                    ? 'Camera Feed Stopped — Re-enable to Continue'
+                                    : 'No Camera Detected — Proctored Event Logged'}
+                          </span>
+                        </p>
+                        <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                          {cameraUiState === 'active'
+                            ? 'Keep your camera visible and stay on this tab. Screen switches, screenshot shortcuts, copy/paste, and right-clicks are logged for administrator review.'
+                            : cameraUiState === 'unavailable'
+                              ? 'No compatible camera was found on this device. Your assessment session and any screen-switch or copy/capture attempts remain monitored and logged.'
+                              : 'Allow webcam access in your browser prompt to unlock the assessment questions.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {(cameraUiState === 'denied' ||
+                      cameraUiState === 'revoked' ||
+                      cameraUiState === 'unavailable') && (
+                      <button
+                        type="button"
+                        onClick={() => setCameraRetryNonce((n) => n + 1)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>
+                          {cameraUiState === 'unavailable' ? 'Recheck Camera' : 'Allow Camera Access'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* Result & Certificate Panel */}
                 {(quizResult || activeProgress?.passed) && (
                   <div
@@ -1330,22 +1990,37 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                             <p className="text-[11px] text-emerald-900 mt-0.5">
                               Issued to <strong>{learnerDisplayName}</strong> · Certificate ID:{' '}
                               <span className="font-mono">
-                                {buildCertificateId(user.uid, activeVideo.id, activeCertificateKind)}
+                                {buildCertificateId(
+                                  user.uid,
+                                  activeVideo.id,
+                                  activeCertificateKind,
+                                  activeCertificateRoleKey,
+                                )}
                               </span>
                             </p>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          disabled={downloadingCert}
-                          onClick={() => void handleDownloadActiveCertificate()}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>
-                            {downloadingCert ? 'Preparing PDF...' : 'Download Certificate (PDF)'}
-                          </span>
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={downloadingCert}
+                            onClick={() => void handlePrintActiveCertificate()}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <span>Print A4</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={downloadingCert}
+                            onClick={() => void handleDownloadActiveCertificate()}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>
+                              {downloadingCert ? 'Preparing PDF...' : 'Download Certificate (PDF)'}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -1363,62 +2038,138 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
                 {/* Render Questions Form (hidden after fresh pass unless user wants to review/retake) */}
                 {(!quizResult || !quizResult.passed) && activeVideo.questions.length > 0 && (
-                  <form onSubmit={handleSubmitQuiz} className="space-y-6">
-                    {activeVideo.questions.map((q, qIdx) => (
-                      <fieldset key={qIdx} className="space-y-2.5">
-                        <legend className="text-sm font-medium text-slate-900">
-                          <span className="font-mono text-xs text-slate-500 mr-2 tabular-nums">
-                            Q{qIdx + 1}.
-                          </span>
-                          {q.question}
-                        </legend>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                          {q.options.map((opt, oIdx) => {
-                            const checked = selectedAnswers[qIdx] === oIdx;
-                            return (
-                              <label
-                                key={oIdx}
-                                className={`flex items-start gap-2.5 p-3 rounded-lg border text-sm transition-colors cursor-pointer ${
-                                  checked
-                                    ? 'bg-teal-50 border-[#1F6E82] text-slate-900'
-                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                                }`}
-                              >
-                                <input
-                                  type="radio"
-                                  name={`question-${activeVideo.id}-${qIdx}`}
-                                  value={oIdx}
-                                  checked={checked}
-                                  onChange={() => handleSelectOption(qIdx, oIdx)}
-                                  className="mt-0.5 accent-[#0D2C45] shrink-0"
-                                />
-                                <span className="leading-snug">{opt}</span>
-                              </label>
-                            );
-                          })}
+                  <div className="relative">
+                    <form
+                      onSubmit={handleSubmitQuiz}
+                      className={`space-y-6 ${
+                        isQuizProtected &&
+                        (quizPrivacyShield ||
+                          cameraUiState === 'denied' ||
+                          cameraUiState === 'revoked')
+                          ? 'blur-md pointer-events-none select-none opacity-25'
+                          : ''
+                      }`}
+                    >
+                      {activeVideo.questions.map((q, qIdx) => (
+                        <fieldset key={qIdx} className="space-y-2.5">
+                          <legend className="text-sm font-medium text-slate-900">
+                            <span className="font-mono text-xs text-slate-500 mr-2 tabular-nums">
+                              Q{qIdx + 1}.
+                            </span>
+                            {q.question}
+                          </legend>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                            {q.options.map((opt, oIdx) => {
+                              const checked = selectedAnswers[qIdx] === oIdx;
+                              return (
+                                <label
+                                  key={oIdx}
+                                  className={`flex items-start gap-2.5 p-3 rounded-lg border text-sm transition-colors cursor-pointer ${
+                                    checked
+                                      ? 'bg-teal-50 border-[#1F6E82] text-slate-900'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <input
+                                    type="radio"
+                                    name={`question-${activeVideo.id}-${qIdx}`}
+                                    value={oIdx}
+                                    checked={checked}
+                                    onChange={() => handleSelectOption(qIdx, oIdx)}
+                                    className="mt-0.5 accent-[#0D2C45] shrink-0"
+                                  />
+                                  <span className="leading-snug">{opt}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </fieldset>
+                      ))}
+
+                      <div className="pt-2 flex items-center justify-between gap-3 border-t border-slate-100">
+                        <button
+                          type="button"
+                          onClick={() => setViewStage('watch')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          <span>Back to Video</span>
+                        </button>
+
+                        <button
+                          type="submit"
+                          disabled={
+                            submittingQuiz ||
+                            (isQuizProtected &&
+                              (cameraUiState === 'denied' || cameraUiState === 'revoked'))
+                          }
+                          className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors cursor-pointer"
+                        >
+                          <span>{submittingQuiz ? 'Submitting...' : 'Submit Answers'}</span>
+                        </button>
+                      </div>
+                    </form>
+
+                    {isQuizProtected &&
+                      (cameraUiState === 'denied' || cameraUiState === 'revoked') && (
+                        <div className="absolute inset-0 z-20 bg-white/95 border border-rose-200 rounded-xl flex flex-col items-center justify-center p-6 text-center space-y-3">
+                          <div className="w-11 h-11 rounded-full bg-rose-50 border border-rose-200 flex items-center justify-center">
+                            <VideoOff className="w-5 h-5 text-rose-700" />
+                          </div>
+                          <div className="space-y-1 max-w-sm">
+                            <h3 className="text-sm font-bold text-slate-900">
+                              {cameraUiState === 'revoked'
+                                ? 'Camera Disconnected — Assessment Locked'
+                                : 'Camera Access Required for Quiz'}
+                            </h3>
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              Enable webcam access in your browser to view and submit this
+                              assessment. Camera denials and interruptions are logged for
+                              administrator review.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuizPrivacyShield(false);
+                              setCameraRetryNonce((n) => n + 1);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] transition-colors cursor-pointer"
+                          >
+                            <Camera className="w-3.5 h-3.5" />
+                            <span>Allow Camera Access</span>
+                          </button>
                         </div>
-                      </fieldset>
-                    ))}
+                      )}
 
-                    <div className="pt-2 flex items-center justify-between gap-3 border-t border-slate-100">
-                      <button
-                        type="button"
-                        onClick={() => setViewStage('watch')}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
-                      >
-                        <ArrowLeft className="w-3.5 h-3.5" />
-                        <span>Back to Video</span>
-                      </button>
-
-                      <button
-                        type="submit"
-                        disabled={submittingQuiz}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors cursor-pointer"
-                      >
-                        <span>{submittingQuiz ? 'Submitting...' : 'Submit Answers'}</span>
-                      </button>
-                    </div>
-                  </form>
+                    {quizPrivacyShield &&
+                      isQuizProtected &&
+                      cameraUiState !== 'denied' &&
+                      cameraUiState !== 'revoked' && (
+                        <div className="absolute inset-0 z-20 bg-white/95 border border-slate-200 rounded-xl flex flex-col items-center justify-center p-6 text-center space-y-3">
+                          <div className="w-11 h-11 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center">
+                            <ShieldAlert className="w-5 h-5 text-amber-700" />
+                          </div>
+                          <div className="space-y-1 max-w-sm">
+                            <h3 className="text-sm font-bold text-slate-900">
+                              Assessment Paused for Integrity Protection
+                            </h3>
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              Questions are hidden when the assessment window loses focus, switches
+                              tabs, or detects a capture shortcut. Keep this window active while
+                              answering.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setQuizPrivacyShield(false)}
+                            className="px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] transition-colors cursor-pointer"
+                          >
+                            Resume Assessment
+                          </button>
+                        </div>
+                      )}
+                  </div>
                 )}
               </div>
             )}
@@ -1533,6 +2284,81 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Integrity / Proctoring Event Detection Popup Modal for Learner */}
+      {!isAdmin && detectionPopup && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="proctor-alert-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full overflow-hidden shadow-xl">
+            <div
+              className={`px-6 py-4 border-b flex items-center justify-between gap-3 ${
+                detectionPopup.severity === 'critical'
+                  ? 'bg-rose-50 border-rose-200'
+                  : 'bg-amber-50 border-amber-200'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldAlert
+                  className={`w-5 h-5 shrink-0 ${
+                    detectionPopup.severity === 'critical' ? 'text-rose-700' : 'text-amber-700'
+                  }`}
+                />
+                <h2
+                  id="proctor-alert-title"
+                  className={`text-sm font-bold truncate ${
+                    detectionPopup.severity === 'critical' ? 'text-rose-950' : 'text-amber-950'
+                  }`}
+                >
+                  {detectionPopup.eventLabel}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetectionPopup(null)}
+                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                aria-label="Close notice"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-3">
+              <p className="text-sm text-slate-700 leading-relaxed">{detectionPopup.message}</p>
+              <p className="text-xs font-medium text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                Recorded event: <span className="font-semibold text-slate-900">{detectionPopup.eventLabel}</span>
+              </p>
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2.5">
+              {detectionPopup.requiresCameraRetry && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDetectionPopup(null);
+                    setQuizPrivacyShield(false);
+                    setCameraRetryNonce((n) => n + 1);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175565] transition-colors cursor-pointer"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Allow Camera Access</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDetectionPopup(null)}
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] transition-colors cursor-pointer"
+              >
+                I Understand — Continue
+              </button>
             </div>
           </div>
         </div>
