@@ -1,20 +1,31 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   Check,
   Download,
   Edit3,
   FileSpreadsheet,
   FileText,
   Film,
+  FolderOpen,
   MessageSquareText,
   Plus,
   Search,
+  Share2,
   Trash2,
   Upload,
   Users,
   X,
 } from 'lucide-react';
+import { ensureDriveAccessToken, getCachedDriveAccessToken } from '../firebase';
+import {
+  checkDriveFileAccess,
+  collectAuthorizedEmailsForVideo,
+  shareDriveFileWithAudience,
+} from '../services/driveFileService';
+import { openGoogleDriveVideoPicker } from '../utils/googlePicker';
+import { DriveShareConfirmModal, type DriveShareModalTargetVideo } from './DriveShareConfirmModal';
 import {
   createTrainingVideo,
   deleteTrainingVideo,
@@ -31,6 +42,7 @@ import {
 } from '../services/firestoreService';
 import {
   BLUEPRINT_LIMITS,
+  type CertificateTrigger,
   type CompletionPopupTrigger,
   type OnboardingStage,
   type PdfResource,
@@ -41,6 +53,7 @@ import {
   type TrackSegment,
   type TrainingVideo,
 } from '../types';
+import { DEFAULT_COURSE_CERTIFICATE_TITLE } from '../utils/brandedEmailTemplate';
 import { extractDriveFileId, getDrivePreviewUrl, resolvePdfActionUrls } from '../utils/drive';
 import {
   applyIndexMode,
@@ -156,6 +169,10 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   const [completionPopupTrigger, setCompletionPopupTrigger] =
     useState<CompletionPopupTrigger>('after_quiz_pass');
 
+  // Automated Certificate Issuance Milestone
+  const [certificateTrigger, setCertificateTrigger] = useState<CertificateTrigger>('none');
+  const [certificateCourseTitle, setCertificateCourseTitle] = useState('');
+
   // Questionnaire state
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
   const [rawExcelRows, setRawExcelRows] = useState<ParsedExcelResult['rawRows'] | null>(null);
@@ -170,6 +187,14 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   } | null>(null);
 
   const [showPreviewEmbed, setShowPreviewEmbed] = useState(false);
+  const [pickingDriveVideo, setPickingDriveVideo] = useState(false);
+  const [driveShareModal, setDriveShareModal] = useState<{
+    video: DriveShareModalTargetVideo;
+    emails: string[];
+    needsPickerNotice: boolean;
+    errorText: string | null;
+  } | null>(null);
+  const [sharingDrive, setSharingDrive] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formMessage, setFormMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
@@ -318,6 +343,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     setCompletionPopupTitle('');
     setCompletionPopupText('');
     setCompletionPopupTrigger('after_quiz_pass');
+    setCertificateTrigger('none');
+    setCertificateCourseTitle('');
 
     setQuestions([]);
     setRawExcelRows(null);
@@ -372,6 +399,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     setCompletionPopupTitle(video.completionPopupTitle ?? '');
     setCompletionPopupText(video.completionPopupText ?? '');
     setCompletionPopupTrigger(video.completionPopupTrigger ?? 'after_quiz_pass');
+    setCertificateTrigger(video.certificateTrigger ?? 'none');
+    setCertificateCourseTitle(video.certificateCourseTitle ?? '');
 
     setQuestions(video.questions);
     setRawExcelRows(null);
@@ -512,6 +541,176 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     ]);
   };
 
+  const handlePickDriveVideo = async () => {
+    setPickingDriveVideo(true);
+    setFormMessage(null);
+    try {
+      const token = await ensureDriveAccessToken();
+      const picked = await openGoogleDriveVideoPicker(token);
+      if (picked) {
+        setDriveUrl(picked.url);
+        if (!title.trim() && picked.name) {
+          setTitle(picked.name.replace(/\.[^/.]+$/, '').slice(0, BLUEPRINT_LIMITS.TITLE_MAX));
+        }
+        setFormMessage({
+          type: 'success',
+          text: `Selected "${picked.name}" from Google Drive and authorized per-file access for portal playback.`,
+        });
+      }
+    } catch (err) {
+      setFormMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to open Google Drive Picker.',
+      });
+    } finally {
+      setPickingDriveVideo(false);
+    }
+  };
+
+  const handleOpenShareModal = async (
+    targetVideo: DriveShareModalTargetVideo,
+    emails: string[],
+  ) => {
+    let needsPickerNotice = false;
+    const existingToken = getCachedDriveAccessToken();
+    if (existingToken) {
+      const check = await checkDriveFileAccess(targetVideo.driveFileId, existingToken);
+      if (!check.accessible && check.needsPicker) {
+        needsPickerNotice = true;
+      }
+    }
+    setDriveShareModal({
+      video: targetVideo,
+      emails,
+      needsPickerNotice,
+      errorText: null,
+    });
+  };
+
+  const handleConfirmDriveShare = async ({
+    makeLinkViewable,
+  }: {
+    makeLinkViewable: boolean;
+  }) => {
+    if (!driveShareModal) return;
+    setSharingDrive(true);
+    setDriveShareModal((prev) => (prev ? { ...prev, errorText: null } : null));
+    try {
+      const token = await ensureDriveAccessToken();
+      const result = await shareDriveFileWithAudience({
+        fileId: driveShareModal.video.driveFileId,
+        emails: driveShareModal.emails,
+        makeLinkViewable,
+        accessToken: token,
+      });
+
+      if (result.needsPicker) {
+        setDriveShareModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                needsPickerNotice: true,
+                errorText: result.errors[0] ?? null,
+              }
+            : null,
+        );
+        return;
+      }
+
+      if (result.errors.length > 0 && result.emailsAdded === 0 && !result.linkShared) {
+        setDriveShareModal((prev) =>
+          prev ? { ...prev, errorText: result.errors.join(' · ') } : null,
+        );
+        return;
+      }
+
+      const parts: string[] = [];
+      if (result.emailsAdded > 0) {
+        parts.push(`shared with ${result.emailsAdded} learner(s)`);
+      }
+      if (result.linkShared) {
+        parts.push('portal autoplay link enabled');
+      }
+      setFormMessage({
+        type: 'success',
+        text: `Updated Google Drive access for "${driveShareModal.video.title}" (${parts.join(', ') || 'already up to date'}).`,
+      });
+      setDriveShareModal(null);
+    } catch (err) {
+      setDriveShareModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              errorText:
+                err instanceof Error ? err.message : 'Unable to share Google Drive file access.',
+            }
+          : null,
+      );
+    } finally {
+      setSharingDrive(false);
+    }
+  };
+
+  const handlePickToAuthorizeModal = async () => {
+    if (!driveShareModal) return;
+    setSharingDrive(true);
+    try {
+      const token = await ensureDriveAccessToken();
+      const picked = await openGoogleDriveVideoPicker(token);
+      if (picked) {
+        const updatedVideo: DriveShareModalTargetVideo = {
+          ...driveShareModal.video,
+          driveFileId: picked.fileId,
+        };
+        if (driveShareModal.video.id) {
+          const existing = videos.find((v) => v.id === driveShareModal.video.id);
+          if (existing) {
+            await updateTrainingVideo(existing.id, {
+              title: existing.title,
+              description: existing.description,
+              driveUrl: picked.url,
+              driveFileId: picked.fileId,
+              audiences: existing.audiences,
+              trackOrders: existing.trackOrders,
+              onboardingStage: existing.onboardingStage,
+              customEmails: existing.customEmails,
+              pdfResources: existing.pdfResources,
+              completionPopupTitle: existing.completionPopupTitle,
+              completionPopupText: existing.completionPopupText,
+              completionPopupTrigger: existing.completionPopupTrigger,
+              certificateTrigger: existing.certificateTrigger,
+              certificateCourseTitle: existing.certificateCourseTitle,
+              passingScore: existing.passingScore,
+              questions: existing.questions,
+            });
+          }
+        }
+        setDriveShareModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                video: updatedVideo,
+                needsPickerNotice: false,
+                errorText: null,
+              }
+            : null,
+        );
+      }
+    } catch (err) {
+      setDriveShareModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              errorText:
+                err instanceof Error ? err.message : 'Unable to authorize video with Picker.',
+            }
+          : null,
+      );
+    } finally {
+      setSharingDrive(false);
+    }
+  };
+
   const executeSave = async (
     payload: SaveVideoInput,
     shiftClashes?: OrderClash[],
@@ -536,7 +735,15 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           text: `Published "${payload.title}" (${formatStageLabel(payload.onboardingStage)})${shiftClashes && shiftClashes.length > 0 ? ' and shifted conflicting video orders down by +1' : ''}.`,
         });
       }
+      const targetEmails = collectAuthorizedEmailsForVideo(
+        { audiences: payload.audiences, customEmails: payload.customEmails },
+        teamAccessList,
+      );
       resetForm();
+      void handleOpenShareModal(
+        { id: editingId ?? undefined, title: payload.title, driveFileId: payload.driveFileId },
+        targetEmails,
+      );
     } catch (err) {
       setFormMessage({
         type: 'error',
@@ -620,6 +827,9 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
       completionPopupTitle: completionPopupTitle.trim(),
       completionPopupText: completionPopupText.trim(),
       completionPopupTrigger,
+      certificateTrigger,
+      certificateCourseTitle:
+        certificateTrigger === 'course_completion' ? certificateCourseTitle.trim() : '',
       passingScore,
       questions,
     };
@@ -704,19 +914,30 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
             </div>
 
             <div>
-              <div className="flex items-center justify-between mb-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <label className="block text-xs font-medium text-slate-700">
                   Google Drive Video Link *
                 </label>
-                {extractedDriveId && (
+                <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => setShowPreviewEmbed((p) => !p)}
-                    className="text-xs font-medium text-[#1F6E82] hover:underline cursor-pointer"
+                    disabled={pickingDriveVideo}
+                    onClick={() => void handlePickDriveVideo()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-[#0D2C45] bg-teal-50 border border-teal-200 rounded-md hover:bg-teal-100 disabled:opacity-60 transition-colors cursor-pointer"
                   >
-                    {showPreviewEmbed ? 'Hide Embed Preview' : 'Preview Drive Video'}
+                    <FolderOpen className="w-3.5 h-3.5 text-[#1F6E82]" />
+                    <span>{pickingDriveVideo ? 'Opening Picker...' : 'Pick from Google Drive'}</span>
                   </button>
-                )}
+                  {extractedDriveId && (
+                    <button
+                      type="button"
+                      onClick={() => setShowPreviewEmbed((p) => !p)}
+                      className="text-xs font-medium text-[#1F6E82] hover:underline cursor-pointer"
+                    >
+                      {showPreviewEmbed ? 'Hide Embed Preview' : 'Preview Drive Video'}
+                    </button>
+                  )}
+                </div>
               </div>
               <input
                 type="text"
@@ -730,9 +951,9 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
               <p className="text-xs text-slate-500 mt-1">
                 {driveUrl.trim()
                   ? extractedDriveId
-                    ? `Detected Drive File ID: ${extractedDriveId}`
+                    ? `Detected Drive File ID: ${extractedDriveId} · Select via "Pick from Google Drive" (or click Share Drive after saving) to automatically grant Viewer access to assigned team members.`
                     : 'Waiting for a valid Google Drive /file/d/{id} or ?id={id} link'
-                  : 'Ensure the Google Drive video sharing permission is set so team members can view it.'}
+                  : 'Click "Pick from Google Drive" to select a video with per-file access, or paste any Google Drive sharing link.'}
               </p>
             </div>
 
@@ -1292,6 +1513,87 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                 className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
               />
             </div>
+
+            {/* Automated Certificate Issuance on Module Pass */}
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <Award className="w-4 h-4 text-[#1F6E82]" />
+                  <span>Certificate Issuance Milestone</span>
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Automatically email a branded certificate from admin@racforge.com and unlock the
+                  downloadable PDF certificate when a learner passes this module.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                {(
+                  [
+                    {
+                      id: 'none',
+                      label: 'No Certificate',
+                      detail: 'Standard training module without certificate issuance.',
+                    },
+                    {
+                      id: 'preliminary',
+                      label: 'Preliminary Training Certificate',
+                      detail: 'Assign to the final video before onboarding.',
+                    },
+                    {
+                      id: 'course_completion',
+                      label: 'Course Completion Certificate',
+                      detail:
+                        'Assign to the final video of After-Onboarding or Custom Audience courses.',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const selected = certificateTrigger === opt.id;
+                  return (
+                    <label
+                      key={opt.id}
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                        selected
+                          ? 'bg-white border-[#1F6E82] text-slate-900'
+                          : 'bg-white/60 border-slate-200 text-slate-700 hover:bg-white'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="certificate-trigger"
+                        value={opt.id}
+                        checked={selected}
+                        onChange={() => setCertificateTrigger(opt.id)}
+                        className="mt-0.5 accent-[#0D2C45] shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-900">{opt.label}</p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">{opt.detail}</p>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {certificateTrigger === 'course_completion' && (
+                <div className="pt-1">
+                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                    Course Title on Certificate (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={BLUEPRINT_LIMITS.CERT_COURSE_TITLE_MAX}
+                    value={certificateCourseTitle}
+                    onChange={(e) => setCertificateCourseTitle(e.target.value)}
+                    placeholder={DEFAULT_COURSE_CERTIFICATE_TITLE}
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Defaults to &ldquo;{DEFAULT_COURSE_CERTIFICATE_TITLE}&rdquo; if left blank.
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1516,6 +1818,11 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                   if (video.completionPopupText.trim().length > 0) {
                     extras.push('Completion Popup');
                   }
+                  if (video.certificateTrigger === 'preliminary') {
+                    extras.push('Issues Preliminary Certificate');
+                  } else if (video.certificateTrigger === 'course_completion') {
+                    extras.push('Issues Course Completion Certificate');
+                  }
 
                   return (
                     <tr key={video.id} className="hover:bg-slate-50 transition-colors">
@@ -1547,6 +1854,23 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleOpenShareModal(
+                                {
+                                  id: video.id,
+                                  title: video.title,
+                                  driveFileId: video.driveFileId,
+                                },
+                                collectAuthorizedEmailsForVideo(video, teamAccessList),
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#0D2C45] bg-teal-50/70 hover:bg-teal-100 rounded-md cursor-pointer"
+                          >
+                            <Share2 className="w-3.5 h-3.5 text-[#1F6E82]" />
+                            <span>Share Drive</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleLoadEdit(video)}
@@ -1669,6 +1993,20 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           </div>
         </div>
       )}
+
+      <DriveShareConfirmModal
+        isOpen={Boolean(driveShareModal)}
+        title="Share Google Drive Access for Video"
+        subtitle="Grant Viewer access on this training video file to the assigned team emails so learners can play it automatically inside the portal."
+        videos={driveShareModal ? [driveShareModal.video] : []}
+        emails={driveShareModal?.emails ?? []}
+        busy={sharingDrive}
+        needsPickerNotice={driveShareModal?.needsPickerNotice ?? false}
+        errorText={driveShareModal?.errorText ?? null}
+        onPickVideoInDrive={() => void handlePickToAuthorizeModal()}
+        onConfirm={(opts) => void handleConfirmDriveShare(opts)}
+        onCancel={() => !sharingDrive && setDriveShareModal(null)}
+      />
     </div>
   );
 };

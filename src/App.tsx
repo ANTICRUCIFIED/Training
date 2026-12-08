@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   BarChart3,
   Briefcase,
@@ -35,13 +35,15 @@ import { SalesContractManager } from './components/SalesContractManager';
 import { TeamAccessWindows } from './components/TeamAccessWindows';
 import { TrainingTrackView } from './components/TrainingTrackView';
 import { VideoUploadManager } from './components/VideoUploadManager';
-import { auth, googleProvider } from './firebase';
+import { auth, googleSignIn, logout } from './firebase';
 import {
   LEGAL_POLICY_VERSION,
   ensureSalesAccessRequest,
+  normalizeEmail,
   recordLegalAcceptance,
   recordLoginLog,
   resolveUserAccess,
+  sortTrainingVideos,
   subscribeAccessRequests,
   subscribeAdminsList,
   subscribeAllProgress,
@@ -59,6 +61,7 @@ import {
   syncSignedInUserProfile,
   updateMySalesAccessRequest,
 } from './services/firestoreService';
+import { sendLearnerLifecycleEmail } from './services/mailNotificationService';
 import type {
   AccessRequestRecord,
   AdminUserRecord,
@@ -79,6 +82,10 @@ import {
   writeBackupToLocalFile,
   type LocalFileHandle,
 } from './utils/portalBackupExport';
+import {
+  computeSequentialVideoDeadlines,
+  resolveLearnerClockAnchorMs,
+} from './utils/trainingDeadlines';
 
 type AppTab =
   | 'operations'
@@ -191,8 +198,10 @@ function TrainingWorkspace() {
   const [localSyncCount, setLocalSyncCount] = useState<number>(0);
   const [localSyncError, setLocalSyncError] = useState<string | null>(null);
 
-  // Unlisted Sales BDM applicant request state
+  // Unlisted Sales BDM applicant request state & learner access metadata (for 24h deadlines)
+  const [myTeamAccess, setMyTeamAccess] = useState<TeamAccessRecord | null>(null);
   const [myAccessRequest, setMyAccessRequest] = useState<AccessRequestRecord | null>(null);
+  const [deadlineClockMs, setDeadlineClockMs] = useState<number>(() => Date.now());
   const [applicantName, setApplicantName] = useState('');
   const [applicantNote, setApplicantNote] = useState('');
   const [savingApplicantInfo, setSavingApplicantInfo] = useState(false);
@@ -239,6 +248,13 @@ function TrainingWorkspace() {
             setMyAccessRequest(reqRecord);
             setApplicantName(reqRecord?.displayName || currentUser.displayName || '');
             setApplicantNote(reqRecord?.note || '');
+            if (reqRecord && reqRecord.status === 'pending') {
+              void sendLearnerLifecycleEmail({
+                eventType: 'signup_request_received',
+                learnerName: reqRecord.displayName || currentUser.displayName || '',
+                dedupeKey: `signup_received_${currentUser.uid}`,
+              });
+            }
           } catch (reqErr) {
             console.error('Failed to initiate Sales access request:', reqErr);
             setApplicantName(currentUser.displayName || '');
@@ -289,6 +305,7 @@ function TrainingWorkspace() {
       } else {
         setAccess(null);
         setHasAcceptedLegalInDb(false);
+        setMyTeamAccess(null);
         setMyAccessRequest(null);
         setVideos([]);
         setUserProgress({});
@@ -374,6 +391,8 @@ function TrainingWorkspace() {
     const unsubProgress = subscribeUserProgress(user.uid, setUserProgress);
 
     let unsubMyContract = () => {};
+    let unsubMyTeamAccess = () => {};
+    let unsubMyAccessReq = () => {};
     let unsubTeam = () => {};
     let unsubAdmins = () => {};
     let unsubRequests = () => {};
@@ -383,6 +402,11 @@ function TrainingWorkspace() {
     let unsubAllContracts = () => {};
     let unsubUserProfiles = () => {};
     let unsubBackups = () => {};
+
+    if (!access.isAdmin && user.email) {
+      unsubMyTeamAccess = subscribeMyTeamAccess(user.email, setMyTeamAccess);
+      unsubMyAccessReq = subscribeMyAccessRequest(user.email, setMyAccessRequest);
+    }
 
     if (access.salesAccess || access.hasSalesContractInvite) {
       unsubMyContract = subscribeMySalesContract(user.email ?? '', setMySalesContract);
@@ -404,6 +428,8 @@ function TrainingWorkspace() {
       unsubVideos();
       unsubProgress();
       unsubMyContract();
+      unsubMyTeamAccess();
+      unsubMyAccessReq();
       unsubTeam();
       unsubAdmins();
       unsubRequests();
@@ -415,6 +441,154 @@ function TrainingWorkspace() {
       unsubBackups();
     };
   }, [user, access, hasAcceptedLegalInDb]);
+
+  // Keep admin 24-hour overdue defaulter flags fresh every minute
+  useEffect(() => {
+    if (!access?.isAdmin) return;
+    const interval = window.setInterval(() => setDeadlineClockMs(Date.now()), 60000);
+    return () => window.clearInterval(interval);
+  }, [access?.isAdmin]);
+
+  // Map of learners currently exceeding the 24-hour per-video completion SLA (for Admin views & sidebar)
+  const overdueDefaultersByEmail = useMemo(() => {
+    if (!access?.isAdmin) return {};
+    const sortedVideos = sortTrainingVideos(videos);
+    if (sortedVideos.length === 0) return {};
+
+    const teamByEmail = new Map<string, TeamAccessRecord>();
+    teamAccessList.forEach((m) => {
+      const email = normalizeEmail(m.email);
+      if (email) teamByEmail.set(email, m);
+    });
+
+    const profileByEmail = new Map<string, UserProfileRecord>();
+    allUserProfiles.forEach((u) => {
+      const email = normalizeEmail(u.email);
+      if (email) profileByEmail.set(email, u);
+    });
+
+    const reqByEmail = new Map<string, AccessRequestRecord>();
+    accessRequests.forEach((r) => {
+      const email = normalizeEmail(r.email);
+      if (email) reqByEmail.set(email, r);
+    });
+
+    const contractByEmail = new Map<string, SalesContractRecord>();
+    allSalesContracts.forEach((c) => {
+      const email = normalizeEmail(c.email);
+      if (email) contractByEmail.set(email, c);
+    });
+
+    const logsByEmail = new Map<string, LoginLogRecord[]>();
+    loginLogs.forEach((log) => {
+      const email = normalizeEmail(log.userEmail);
+      if (!email) return;
+      const list = logsByEmail.get(email) ?? [];
+      list.push(log);
+      logsByEmail.set(email, list);
+    });
+
+    const progressByKey = new Map<string, UserVideoProgress>();
+    allProgress.forEach((p) => {
+      const email = normalizeEmail(p.userEmail);
+      if (!email) return;
+      const key = `${email}::${p.videoId}`;
+      const existing = progressByKey.get(key);
+      if (
+        !existing ||
+        (p.passed && !existing.passed) ||
+        p.bestScore > existing.bestScore ||
+        (p.lastAccessedAt?.toMillis() ?? 0) > (existing.lastAccessedAt?.toMillis() ?? 0)
+      ) {
+        progressByKey.set(key, p);
+      }
+    });
+
+    const emails = new Set<string>();
+    teamAccessList.forEach((m) => {
+      if (m.operationsAccess || m.salesAccess || m.customAccess) {
+        const email = normalizeEmail(m.email);
+        if (email) emails.add(email);
+      }
+    });
+    sortedVideos.forEach((v) => {
+      v.customEmails.forEach((raw) => {
+        const email = normalizeEmail(raw);
+        if (email) emails.add(email);
+      });
+    });
+    allProgress.forEach((p) => {
+      const email = normalizeEmail(p.userEmail);
+      if (email) emails.add(email);
+    });
+
+    const result: Record<string, { overdueCount: number; maxOverdueByMs: number }> = {};
+
+    emails.forEach((email) => {
+      const teamRec = teamByEmail.get(email) ?? null;
+      const memberVideos = sortedVideos.filter((v) => {
+        if (teamRec?.operationsAccess && v.audiences.includes('operations')) return true;
+        if (teamRec?.salesAccess && v.audiences.includes('sales')) return true;
+        if (teamRec?.customAccess && v.audiences.includes('custom')) return true;
+        if (v.customEmails.length > 0 && v.customEmails.includes(email)) return true;
+        return progressByKey.has(`${email}::${v.id}`);
+      });
+
+      if (memberVideos.length === 0) return;
+
+      const progressByVideoId: Record<string, UserVideoProgress | undefined> = {};
+      memberVideos.forEach((v) => {
+        progressByVideoId[v.id] = progressByKey.get(`${email}::${v.id}`);
+      });
+
+      const anchorMs = resolveLearnerClockAnchorMs({
+        teamAccess: teamRec,
+        accessRequest: reqByEmail.get(email) ?? null,
+        userProfile: profileByEmail.get(email) ?? null,
+        loginLogs: logsByEmail.get(email) ?? [],
+      });
+
+      const enforceSalesContractGate = Boolean(teamRec?.salesAccess && !teamRec?.operationsAccess);
+      const deadlines = computeSequentialVideoDeadlines({
+        orderedVideos: memberVideos,
+        progressByVideoId,
+        anchorMs,
+        nowMs: deadlineClockMs,
+        enforceSalesContractGate,
+        salesContract: contractByEmail.get(email) ?? null,
+      });
+
+      let overdueCount = 0;
+      let maxOverdueByMs = 0;
+      memberVideos.forEach((v) => {
+        const dl = deadlines[v.id];
+        if (dl?.isOverdue) {
+          overdueCount += 1;
+          if (dl.overdueByMs > maxOverdueByMs) {
+            maxOverdueByMs = dl.overdueByMs;
+          }
+        }
+      });
+
+      if (overdueCount > 0) {
+        result[email] = { overdueCount, maxOverdueByMs };
+      }
+    });
+
+    return result;
+  }, [
+    access?.isAdmin,
+    videos,
+    teamAccessList,
+    allUserProfiles,
+    accessRequests,
+    allSalesContracts,
+    loginLogs,
+    allProgress,
+    deadlineClockMs,
+  ]);
+
+  const overdueDefaulterCount = Object.keys(overdueDefaultersByEmail).length;
 
   // Continuous zero-click local backup sync whenever ANY Learner or Admin collection changes
   useEffect(() => {
@@ -614,7 +788,7 @@ function TrainingWorkspace() {
         // ignore
       }
       setPreviouslyAccepted(true);
-      await signInWithPopup(auth, googleProvider);
+      await googleSignIn();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
       setAuthError(msg);
@@ -649,7 +823,7 @@ function TrainingWorkspace() {
         // ignore
       }
     }
-    await signOut(auth);
+    await logout();
   };
 
   const handleSaveApplicantDetails = async (e: React.FormEvent, resubmit = false) => {
@@ -661,13 +835,26 @@ function TrainingWorkspace() {
       if (!myAccessRequest) {
         const created = await ensureSalesAccessRequest(user, applicantNote);
         setMyAccessRequest(created);
+        if (created && created.status === 'pending') {
+          void sendLearnerLifecycleEmail({
+            eventType: 'signup_request_received',
+            learnerName: applicantName || user.displayName || '',
+            dedupeKey: `signup_received_${user.uid}`,
+          });
+        }
       } else {
         await updateMySalesAccessRequest(user, applicantName, applicantNote, resubmit);
+        if (resubmit) {
+          void sendLearnerLifecycleEmail({
+            eventType: 'signup_request_received',
+            learnerName: applicantName || user.displayName || '',
+          });
+        }
       }
       setApplicantFeedback(
         resubmit
-          ? 'Your Sales Team (BDM) access request has been resubmitted for administrator review.'
-          : 'Your details have been saved for the administrator.',
+          ? 'Your Sales Team (BDM) access request has been resubmitted. Please check your email regularly for approval updates.'
+          : 'Your details have been saved for the administrator. Please check your email regularly for approval updates.',
       );
     } catch (err) {
       setApplicantFeedback(
@@ -956,8 +1143,10 @@ function TrainingWorkspace() {
                   : 'Because your email is not yet on an active team list, a Sales Team (BDM) signup request has been automatically sent to the administrator for approval.'}
               </p>
               <p className="text-xs text-slate-500 mt-2">
-                Operations Team access is assigned directly by administrators only. Once your Sales
-                Team (BDM) login is approved, this screen will unlock automatically.
+                Operations Team access is assigned directly by administrators only. A confirmation
+                email has been sent from <span className="font-mono text-slate-700">admin@racforge.com</span>{' '}
+                — please check your email regularly for approval updates, or leave this page open
+                to unlock automatically.
               </p>
             </div>
 
@@ -1141,6 +1330,8 @@ function TrainingWorkspace() {
                       : item.id === 'admin-contracts'
                         ? allSalesContracts.filter((c) => c.status === 'submitted').length
                         : 0;
+                  const defaulterBadgeCount =
+                    item.id === 'admin-analytics' ? overdueDefaulterCount : 0;
                   return (
                     <button
                       key={item.id}
@@ -1163,6 +1354,16 @@ function TrainingWorkspace() {
                           }`}
                         >
                           {pendingCount}
+                        </span>
+                      )}
+                      {defaulterBadgeCount > 0 && (
+                        <span
+                          title={`${defaulterBadgeCount} learner(s) overdue (>24h)`}
+                          className={`font-mono text-xs font-bold tabular-nums shrink-0 ${
+                            active ? 'text-rose-300' : 'text-rose-700'
+                          }`}
+                        >
+                          {defaulterBadgeCount}
                         </span>
                       )}
                     </button>
@@ -1300,6 +1501,9 @@ function TrainingWorkspace() {
               progressMap={userProgress}
               user={user}
               isAdmin={access.isAdmin}
+              teamAccessRecord={myTeamAccess}
+              accessRequestRecord={myAccessRequest}
+              userProfile={myUserProfile}
             />
           )}
 
@@ -1311,6 +1515,10 @@ function TrainingWorkspace() {
               user={user}
               isAdmin={access.isAdmin}
               salesContractStatus={mySalesContract?.status ?? 'none'}
+              salesContract={mySalesContract}
+              teamAccessRecord={myTeamAccess}
+              accessRequestRecord={myAccessRequest}
+              userProfile={myUserProfile}
               onOpenSalesContract={() =>
                 setActiveTab(
                   access.isAdmin && !access.hasSalesContractInvite
@@ -1328,6 +1536,9 @@ function TrainingWorkspace() {
               progressMap={userProgress}
               user={user}
               isAdmin={access.isAdmin}
+              teamAccessRecord={myTeamAccess}
+              accessRequestRecord={myAccessRequest}
+              userProfile={myUserProfile}
             />
           )}
 
@@ -1350,10 +1561,12 @@ function TrainingWorkspace() {
 
           {activeTab === 'admin-access' && access.isAdmin && (
             <TeamAccessWindows
+              videos={videos}
               teamAccessList={teamAccessList}
               adminsList={adminsList}
               accessRequests={accessRequests}
               adminUid={user.uid}
+              overdueDefaultersByEmail={overdueDefaultersByEmail}
             />
           )}
 
@@ -1376,6 +1589,9 @@ function TrainingWorkspace() {
               engagementEvents={engagementEvents}
               loginLogs={loginLogs}
               teamAccessList={teamAccessList}
+              userProfiles={allUserProfiles}
+              accessRequests={accessRequests}
+              salesContracts={allSalesContracts}
             />
           )}
 

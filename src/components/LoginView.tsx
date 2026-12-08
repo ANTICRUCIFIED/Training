@@ -357,11 +357,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   <Lock className="w-4 h-4 text-[#0D2C45] mt-0.5 shrink-0" />
                   <div>
                     <p className="text-sm font-medium text-slate-900">
-                      Zero Access to Personal Google Data
+                      Per-File Training Video Access Only
                     </p>
                     <p className="text-xs text-slate-600 leading-relaxed mt-1">
-                      We never request access to your personal Gmail, Google Drive files, Calendar,
-                      or Contacts. All training records remain private within RAC Forge Pvt. Ltd.
+                      Uses only non-restricted per-file permissions for training videos explicitly
+                      selected or added in this portal. We never access unrelated Google Drive
+                      files, Gmail, Calendar, or Contacts.
                     </p>
                   </div>
                 </div>

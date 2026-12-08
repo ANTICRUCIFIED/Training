@@ -38,9 +38,11 @@
           (<a href="https://www.racforge.com">https://www.racforge.com</a>).
         </p>
         <p>
-          This portal uses Google Sign-In (Firebase Authentication) solely for basic identity
-          verification (<code>openid</code>, <code>email</code>, and <code>profile</code>) to verify
-          authorized personnel. It does not access personal Gmail, Google Drive, Calendar, or Contacts data.
+          This portal uses Google Sign-In (Firebase Authentication) for identity verification
+          (<code>openid</code>, <code>email</code>, and <code>profile</code>) and non-restricted
+          per-file access (<code>https://www.googleapis.com/auth/drive.file</code>) solely for
+          training videos explicitly selected or added in the portal. It never accesses unrelated
+          Google Drive files, Gmail, Calendar, or Contacts data.
         </p>
         <p>
           <strong>Important:</strong> Before signing in for the first time, users must read and agree to our

@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  AlertTriangle,
+  ArrowLeft,
   ArrowRight,
+  Award,
   CheckCircle2,
   Clock,
   Download,
-  ExternalLink,
+  Eye,
   FileSignature,
   FileText,
   HelpCircle,
@@ -13,6 +16,7 @@ import {
   MessageSquareText,
   Play,
   RotateCcw,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
@@ -25,19 +29,35 @@ import {
   videoBelongsToTrack,
   type QuizSubmissionResult,
 } from '../services/firestoreService';
+import {
+  getTeamDisplayLabel,
+  resolveDirectVideoStream,
+  sendLearnerLifecycleEmail,
+} from '../services/mailNotificationService';
 import type {
-  OnboardingStage,
+  AccessRequestRecord,
+  SalesContractRecord,
   SalesContractStatus,
+  TeamAccessRecord,
   TrackSegment,
   TrainingVideo,
+  UserProfileRecord,
   UserVideoProgress,
 } from '../types';
+import { DEFAULT_COURSE_CERTIFICATE_TITLE } from '../utils/brandedEmailTemplate';
 import {
-  getDriveExternalUrl,
-  getDrivePreviewUrl,
-  resolvePdfActionUrls,
-} from '../utils/drive';
-import { formatStageLabel, formatVideoAudiencesSummary } from './VideoUploadManager';
+  buildCertificateId,
+  downloadTrainingCertificatePdf,
+  formatCertificateDate,
+} from '../utils/certificatePdfGenerator';
+import { getDriveAutoplayPreviewUrl, resolvePdfActionUrls } from '../utils/drive';
+import {
+  computeSequentialVideoDeadlines,
+  formatDeadlineDuration,
+  formatDueTimestamp,
+  resolveLearnerClockAnchorMs,
+} from '../utils/trainingDeadlines';
+import { formatStageLabel } from './VideoUploadManager';
 
 interface TrainingTrackViewProps {
   track: TrackSegment;
@@ -46,15 +66,15 @@ interface TrainingTrackViewProps {
   user: User;
   isAdmin: boolean;
   salesContractStatus?: SalesContractStatus | 'none';
+  salesContract?: SalesContractRecord | null;
+  teamAccessRecord?: TeamAccessRecord | null;
+  accessRequestRecord?: AccessRequestRecord | null;
+  userProfile?: UserProfileRecord | null;
   onOpenSalesContract?: () => void;
 }
 
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const mins = Math.floor(seconds / 60);
-  const secs = seconds % 60;
-  return `${mins}m ${secs}s`;
-}
+type VideoViewStage = 'watch' | 'quiz';
+type StreamMode = 'loading' | 'native' | 'drive_embed';
 
 export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   track,
@@ -63,9 +83,15 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   user,
   isAdmin,
   salesContractStatus = 'none',
+  salesContract = null,
+  teamAccessRecord = null,
+  accessRequestRecord = null,
+  userProfile = null,
   onOpenSalesContract,
 }) => {
   const userEmail = normalizeEmail(user.email ?? '');
+  const learnerDisplayName =
+    (userProfile?.legalName || user.displayName || userEmail.split('@')[0] || 'Learner').trim();
 
   const trackVideos = useMemo(() => {
     const filtered = videos.filter((v) => videoBelongsToTrack(v, track, userEmail, isAdmin));
@@ -73,20 +99,78 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   }, [videos, track, isAdmin, userEmail]);
 
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
+  const [viewStage, setViewStage] = useState<VideoViewStage>('watch');
+  const [streamMode, setStreamMode] = useState<StreamMode>('loading');
+  const [directStreamUrl, setDirectStreamUrl] = useState<string | null>(null);
+  const [autoplayMuted, setAutoplayMuted] = useState<boolean>(false);
+
   const [adminUnlockAll, setAdminUnlockAll] = useState<boolean>(false);
+  // Strictly hide internal admin metadata ("Before Onboarding", "#4") by default — learners never see it
+  const [showAdminTags, setShowAdminTags] = useState<boolean>(false);
+
   const [selectedAnswers, setSelectedAnswers] = useState<Record<number, number>>({});
   const [submittingQuiz, setSubmittingQuiz] = useState<boolean>(false);
   const [quizResult, setQuizResult] = useState<QuizSubmissionResult | null>(null);
   const [quizError, setQuizError] = useState<string | null>(null);
+  const [downloadingCert, setDownloadingCert] = useState<boolean>(false);
+  const [emailDispatchNote, setEmailDispatchNote] = useState<string | null>(null);
   const [completionModalOpen, setCompletionModalOpen] = useState<boolean>(false);
   const [completionModalSource, setCompletionModalSource] = useState<'quiz' | 'video'>('quiz');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const mainStageRef = useRef<HTMLDivElement | null>(null);
+  const videoElementRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => setNowMs(Date.now()), 60000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   // Sales Team ONLY: After-Onboarding modules require the Sales Contractor Agreement to be signed
   const requiresSalesContractForPost = track === 'sales' && !(isAdmin && adminUnlockAll);
   const isSalesContractSigned =
     salesContractStatus === 'submitted' || salesContractStatus === 'approved';
 
-  // Determine unlocked status per module sequentially (Before Onboarding -> After Onboarding)
+  // 24-hour sequential completion deadlines (starting from login approval or first login)
+  const learnerAnchorMs = useMemo(
+    () =>
+      resolveLearnerClockAnchorMs({
+        teamAccess: teamAccessRecord,
+        accessRequest: accessRequestRecord,
+        userProfile,
+      }),
+    [teamAccessRecord, accessRequestRecord, userProfile],
+  );
+
+  const deadlineMap = useMemo(
+    () =>
+      computeSequentialVideoDeadlines({
+        orderedVideos: trackVideos,
+        progressByVideoId: progressMap,
+        anchorMs: learnerAnchorMs,
+        nowMs,
+        enforceSalesContractGate: requiresSalesContractForPost,
+        salesContract,
+      }),
+    [
+      trackVideos,
+      progressMap,
+      learnerAnchorMs,
+      nowMs,
+      requiresSalesContractForPost,
+      salesContract,
+    ],
+  );
+
+  const overdueVideos = useMemo(
+    () =>
+      isAdmin && adminUnlockAll
+        ? []
+        : trackVideos.filter((v) => deadlineMap[v.id]?.isOverdue),
+    [trackVideos, deadlineMap, isAdmin, adminUnlockAll],
+  );
+
+  // Determine unlocked status per module sequentially
   const unlockedMap = useMemo(() => {
     const map: Record<string, boolean> = {};
     trackVideos.forEach((video, index) => {
@@ -142,6 +226,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const activeVideoIndex = trackVideos.findIndex((v) => v.id === selectedVideoId);
   const activeVideo = activeVideoIndex >= 0 ? trackVideos[activeVideoIndex] : null;
   const activeProgress = activeVideo ? progressMap[activeVideo.id] : undefined;
+  const activeDeadline = activeVideo ? deadlineMap[activeVideo.id] : undefined;
   const nextVideo =
     activeVideoIndex >= 0 && activeVideoIndex + 1 < trackVideos.length
       ? trackVideos[activeVideoIndex + 1]
@@ -153,33 +238,92 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       !isSalesContractSigned,
   );
 
+  // Reset sequential stage to 'watch' whenever the active video changes
   useEffect(() => {
+    setViewStage('watch');
     setSelectedAnswers({});
     setQuizResult(null);
     setQuizError(null);
+    setEmailDispatchNote(null);
     setCompletionModalOpen(false);
   }, [selectedVideoId]);
 
-  // Record video_open once per video selection and send watch heartbeats every 15s
+  // Resolve direct native HTML5 video stream; seamlessly fall back to embedded Drive player when needed (zero text screens)
+  useEffect(() => {
+    if (!activeVideo) {
+      setStreamMode('loading');
+      setDirectStreamUrl(null);
+      setAutoplayMuted(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setStreamMode('loading');
+    setDirectStreamUrl(null);
+    setAutoplayMuted(false);
+
+    void resolveDirectVideoStream(activeVideo.driveFileId, controller.signal).then((res) => {
+      if (controller.signal.aborted) return;
+      if (res.playable && res.streamUrl) {
+        setDirectStreamUrl(res.streamUrl);
+        setStreamMode('native');
+      } else {
+        setDirectStreamUrl(null);
+        setStreamMode('drive_embed');
+      }
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeVideo?.id, activeVideo?.driveFileId]);
+
+  // Attempt immediate automatic playback whenever the native stream becomes ready
+  const triggerAutoplay = () => {
+    const el = videoElementRef.current;
+    if (!el) return;
+    el.muted = false;
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise
+        .then(() => {
+          setAutoplayMuted(false);
+        })
+        .catch(() => {
+          // Browser autoplay policy blocked unmuted playback — auto-play muted with 1-click Unmute
+          el.muted = true;
+          setAutoplayMuted(true);
+          void el.play().catch(() => {
+            // Keep native controls ready if browser blocks all autoplay
+          });
+        });
+    }
+  };
+
+  // Record video_open once per video selection and send watch heartbeats every 15s while watching
   const openedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!activeVideo || !unlockedMap[activeVideo.id]) return;
 
     if (openedRef.current !== activeVideo.id) {
       openedRef.current = activeVideo.id;
-      void recordVideoOpen(user, activeVideo);
+      recordVideoOpen(user, activeVideo).catch((err) => {
+        console.warn('Video open tracking skipped:', err);
+      });
     }
 
     const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void recordWatchHeartbeat(user, activeVideo, 15);
+      if (document.visibilityState === 'visible' && viewStage === 'watch') {
+        recordWatchHeartbeat(user, activeVideo, 15).catch((err) => {
+          console.warn('Watch heartbeat skipped:', err);
+        });
       }
     }, 15000);
 
     return () => {
       window.clearInterval(interval);
     };
-  }, [activeVideo, unlockedMap, user]);
+  }, [activeVideo, unlockedMap, user, viewStage]);
 
   const preVideos = useMemo(
     () => trackVideos.filter((v) => v.onboardingStage === 'pre_onboarding'),
@@ -197,21 +341,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const completionPct =
     trackVideos.length > 0 ? Math.round((completedCount / trackVideos.length) * 100) : 0;
 
-  const currentStageLabel =
-    trackVideos.length === 0
-      ? 'No Modules'
-      : completedCount === trackVideos.length
-        ? 'All Stages Completed'
-        : prePassed < preVideos.length
-          ? 'Stage 1: Before Onboarding'
-          : 'Stage 2: After Onboarding';
-
   const trackTitle =
     track === 'operations'
-      ? 'Operations Training Window'
+      ? 'Operations Training'
       : track === 'sales'
-        ? 'Sales Training Window'
-        : 'Custom Audience Training Window';
+        ? 'Sales Training'
+        : 'Training Program';
 
   const activeHasPopupContent = Boolean(
     activeVideo &&
@@ -227,13 +362,112 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
   const isActivePassed = Boolean(quizResult ? quizResult.passed : activeProgress?.passed);
 
+  const activeCertificateKind =
+    activeVideo && activeVideo.certificateTrigger !== 'none'
+      ? activeVideo.certificateTrigger
+      : null;
+
+  const activeCertificateTitle =
+    activeCertificateKind === 'preliminary'
+      ? 'Preliminary Training Certificate'
+      : (activeVideo?.certificateCourseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE;
+
+  const triggerMilestoneEmails = async (video: TrainingVideo) => {
+    const dispatchedLabels: string[] = [];
+
+    // 1. Check if all pre-onboarding videos in this track are now passed
+    if (video.onboardingStage === 'pre_onboarding' && preVideos.length > 0) {
+      const allPreNowPassed = preVideos.every(
+        (v) => v.id === video.id || Boolean(progressMap[v.id]?.passed),
+      );
+      if (allPreNowPassed) {
+        const res = await sendLearnerLifecycleEmail({
+          eventType: 'onboarding_completed',
+          learnerName: learnerDisplayName,
+          trackLabel: getTeamDisplayLabel(track),
+          dedupeKey: `onboarding_done_${user.uid}_${track}`,
+        });
+        if (res.ok) {
+          dispatchedLabels.push('Onboarding Completion email');
+        }
+      }
+    }
+
+    // 2. Preliminary Training Certificate email
+    if (video.certificateTrigger === 'preliminary') {
+      const certId = buildCertificateId(user.uid, video.id, 'preliminary');
+      const issueDate = formatCertificateDate();
+      const res = await sendLearnerLifecycleEmail({
+        eventType: 'preliminary_certificate',
+        learnerName: learnerDisplayName,
+        certificateId: certId,
+        issueDate,
+        videoTitle: video.title,
+        dedupeKey: `cert_prelim_${user.uid}_${video.id}`,
+      });
+      if (res.ok) {
+        dispatchedLabels.push('Preliminary Training Certificate email');
+      }
+    }
+
+    // 3. Course Completion Certificate email
+    if (video.certificateTrigger === 'course_completion') {
+      const certId = buildCertificateId(user.uid, video.id, 'course_completion');
+      const issueDate = formatCertificateDate();
+      const courseTitle =
+        (video.certificateCourseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE;
+      const res = await sendLearnerLifecycleEmail({
+        eventType: 'course_completion_certificate',
+        learnerName: learnerDisplayName,
+        certificateId: certId,
+        issueDate,
+        courseTitle,
+        videoTitle: video.title,
+        dedupeKey: `cert_course_${user.uid}_${video.id}`,
+      });
+      if (res.ok) {
+        dispatchedLabels.push('Course Completion Certificate email');
+      }
+    }
+
+    if (dispatchedLabels.length > 0) {
+      setEmailDispatchNote(
+        `Automated ${dispatchedLabels.join(' & ')} sent from admin@racforge.com to ${userEmail}.`,
+      );
+    }
+  };
+
+  const handleDownloadActiveCertificate = async () => {
+    if (!activeVideo || !activeCertificateKind) return;
+    setDownloadingCert(true);
+    try {
+      const issueDate = activeProgress?.completedAt
+        ? formatCertificateDate(activeProgress.completedAt.toDate())
+        : formatCertificateDate();
+      const certificateId = buildCertificateId(user.uid, activeVideo.id, activeCertificateKind);
+      await downloadTrainingCertificatePdf({
+        certificateType: activeCertificateKind,
+        recipientName: learnerDisplayName,
+        recipientEmail: userEmail,
+        certificateId,
+        issueDate,
+        courseTitle:
+          activeCertificateKind === 'course_completion'
+            ? (activeVideo.certificateCourseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE
+            : undefined,
+        moduleTitle: activeVideo.title,
+      });
+    } finally {
+      setDownloadingCert(false);
+    }
+  };
+
   const handleSelectOption = (questionIndex: number, optionIndex: number) => {
     setSelectedAnswers((prev) => ({ ...prev, [questionIndex]: optionIndex }));
     setQuizError(null);
   };
 
-  const handleSubmitQuiz = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeQuizSubmission = async () => {
     if (!activeVideo) return;
 
     if (activeVideo.questions.length > 0) {
@@ -252,22 +486,48 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       const result = await submitQuestionnaireAttempt(user, activeVideo, selectedAnswers);
       setQuizResult(result);
 
-      const shouldPopupOnPass =
-        result.passed &&
-        (activeVideo.completionPopupTrigger === 'after_quiz_pass' ||
-          activeVideo.completionPopupTrigger === 'both') &&
-        (activeVideo.completionPopupText.trim().length > 0 ||
-          activeVideo.pdfResources.length > 0);
+      if (result.passed) {
+        void triggerMilestoneEmails(activeVideo);
 
-      if (shouldPopupOnPass) {
-        setCompletionModalSource('quiz');
-        setCompletionModalOpen(true);
+        const shouldPopupOnPass =
+          (activeVideo.completionPopupTrigger === 'after_quiz_pass' ||
+            activeVideo.completionPopupTrigger === 'both') &&
+          (activeVideo.completionPopupText.trim().length > 0 ||
+            activeVideo.pdfResources.length > 0);
+
+        if (shouldPopupOnPass) {
+          setCompletionModalSource('quiz');
+          setCompletionModalOpen(true);
+        }
       }
     } catch (err) {
       setQuizError(err instanceof Error ? err.message : 'Unable to submit questionnaire.');
     } finally {
       setSubmittingQuiz(false);
     }
+  };
+
+  const handleSubmitQuiz = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeQuizSubmission();
+  };
+
+  const handleProceedToQuestionnaire = () => {
+    if (!activeVideo) return;
+    if (activeVideo.questions.length === 0) {
+      setViewStage('quiz');
+      void executeQuizSubmission();
+    } else {
+      setViewStage('quiz');
+    }
+    mainStageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleAdvanceToNextVideo = () => {
+    if (!nextVideo || nextVideoLockedByContract) return;
+    setSelectedVideoId(nextVideo.id);
+    setViewStage('watch');
+    mainStageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const handleRetake = () => {
@@ -281,41 +541,44 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
         <Play className="w-8 h-8 text-slate-400 mx-auto mb-3" />
         <h2 className="text-base font-semibold text-slate-900">
-          No training modules assigned to{' '}
-          {track === 'operations'
-            ? 'Operations'
-            : track === 'sales'
-              ? 'Sales'
-              : 'Custom Audience'}{' '}
-          yet
+          No training modules available yet
         </h2>
         <p className="text-sm text-slate-500 max-w-md mx-auto mt-1.5">
-          Once an administrator publishes training modules for this window, they will appear here
-          organized by Before Onboarding and After Onboarding stages.
+          Once training modules are published for your program, they will appear here ready to watch
+          in sequence.
         </p>
       </div>
     );
   }
 
-  const stageGroups: Array<{
-    key: OnboardingStage;
-    heading: string;
-    items: TrainingVideo[];
-    passedCount: number;
-  }> = [
-    {
-      key: 'pre_onboarding' as const,
-      heading: 'Before Onboarding',
-      items: preVideos,
-      passedCount: prePassed,
-    },
-    {
-      key: 'post_onboarding' as const,
-      heading: 'After Onboarding',
-      items: postVideos,
-      passedCount: postPassed,
-    },
-  ].filter((g) => g.items.length > 0);
+  // Strict learner isolation: learners NEVER see "Before Onboarding", "After Onboarding", or "#" tags.
+  // Only admins who explicitly enable "Show Admin Tags" see stage labels and "#" order numbers here.
+  const canShowAdminMeta = isAdmin && showAdminTags;
+  const showStageDividers = canShowAdminMeta || (requiresSalesContractForPost && postVideos.length > 0);
+
+  const sidebarSections = showStageDividers
+    ? [
+        {
+          key: 'pre_onboarding' as const,
+          heading: canShowAdminMeta ? 'Before Onboarding' : 'Initial Modules',
+          items: preVideos,
+          passedCount: prePassed,
+        },
+        {
+          key: 'post_onboarding' as const,
+          heading: canShowAdminMeta ? 'After Onboarding' : 'Additional Modules',
+          items: postVideos,
+          passedCount: postPassed,
+        },
+      ].filter((g) => g.items.length > 0)
+    : [
+        {
+          key: 'all' as const,
+          heading: '',
+          items: trackVideos,
+          passedCount: completedCount,
+        },
+      ];
 
   return (
     <div className="space-y-6">
@@ -324,28 +587,43 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         <div>
           <h1 className="text-xl font-bold text-slate-900">{trackTitle}</h1>
           <p className="text-sm text-slate-500 mt-1">
-            {currentStageLabel} · Level {completedCount} of {trackVideos.length} completed ·{' '}
-            {remainingCount} remaining
+            <span className="font-mono tabular-nums">{completedCount}</span> of{' '}
+            <span className="font-mono tabular-nums">{trackVideos.length}</span> videos completed ·{' '}
+            <span className="font-mono tabular-nums">{remainingCount}</span> remaining
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-6">
+        <div className="flex flex-wrap items-center gap-3">
           {isAdmin && (
-            <button
-              type="button"
-              onClick={() => setAdminUnlockAll((prev) => !prev)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                adminUnlockAll
-                  ? 'bg-teal-50 border-teal-200 text-[#0D2C45]'
-                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              {adminUnlockAll ? 'Admin Preview: All Unlocked' : 'Admin Preview: Enforced Gating'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setShowAdminTags((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  showAdminTags
+                    ? 'bg-slate-900 border-slate-900 text-white'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>{showAdminTags ? 'Admin Tags: Shown' : 'Learner View (Tags Hidden)'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdminUnlockAll((prev) => !prev)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  adminUnlockAll
+                    ? 'bg-teal-50 border-teal-200 text-[#0D2C45]'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {adminUnlockAll ? 'Admin Preview: All Unlocked' : 'Admin Preview: Enforced Gating'}
+              </button>
+            </>
           )}
           <div className="min-w-[190px]">
             <div className="flex items-center justify-between text-xs text-slate-600 mb-1.5">
-              <span>Track Progress</span>
+              <span>Progress</span>
               <span className="font-mono font-medium tabular-nums">
                 {completedCount}/{trackVideos.length} ({completionPct}%)
               </span>
@@ -360,7 +638,37 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         </div>
       </div>
 
-      {/* Sales-Only After-Onboarding Contract Gate Callout */}
+      {/* 24-Hour Overdue Alert Banner */}
+      {overdueVideos.length > 0 && (
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-semibold text-rose-950">
+                Overdue Training — {overdueVideos.length} video
+                {overdueVideos.length === 1 ? '' : 's'} missed the 24-hour completion window
+              </p>
+              <p className="text-xs text-rose-900 mt-0.5 leading-relaxed">
+                Each video must be watched and its questionnaire passed within 24 hours of access
+                approval or completing the previous video. Your overdue status is visible to
+                administrators until completed.
+              </p>
+            </div>
+          </div>
+          {activeVideo?.id !== overdueVideos[0].id && (
+            <button
+              type="button"
+              onClick={() => setSelectedVideoId(overdueVideos[0].id)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-rose-700 rounded-lg hover:bg-rose-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Open Overdue Video</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Sales-Only Contract Gate Callout */}
       {requiresSalesContractForPost && !isSalesContractSigned && postVideos.length > 0 && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
@@ -368,17 +676,17 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
             <div>
               <p className="text-sm font-semibold text-amber-950">
                 {salesContractStatus === 'changes_requested'
-                  ? 'Sales Contract Revision Required to Unlock After-Onboarding Videos'
+                  ? 'Sales Contract Revision Required to Unlock Remaining Videos'
                   : salesContractStatus === 'invited'
-                    ? 'Sign Your Sales Contractor Agreement to Unlock After-Onboarding Videos'
-                    : 'After-Onboarding Sales Videos Require a Signed Contractor Agreement'}
+                    ? 'Sign Your Sales Contractor Agreement to Unlock Remaining Videos'
+                    : 'Additional Sales Videos Require a Signed Contractor Agreement'}
               </p>
               <p className="text-xs text-amber-900 mt-0.5 leading-relaxed">
                 {salesContractStatus === 'changes_requested'
-                  ? 'An administrator requested updates to your contract submission. Re-sign the agreement to unlock Stage 2 modules.'
+                  ? 'An administrator requested updates to your contract submission. Re-sign the agreement to unlock the remaining videos.'
                   : salesContractStatus === 'invited'
-                    ? 'Your contract form is ready. Complete the 3-step agreement and upload your signature to unlock After-Onboarding training.'
-                    : 'Once the primary administrator shares your Sales Contractor Agreement, complete and sign it in the Sales Contract tab to unlock Stage 2 modules.'}
+                    ? 'Your contract form is ready. Complete the agreement and upload your signature to unlock the next training section.'
+                    : 'Once your Sales Contractor Agreement is shared, complete and sign it in the Sales Contract tab to unlock the remaining videos.'}
               </p>
             </div>
           </div>
@@ -401,26 +709,28 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         </div>
       )}
 
-      {/* Main Split: Sequential Playlist + Active Player & Quiz */}
+      {/* Main Split: Sequential Playlist + Active Single-Step Window (Video OR Questionnaire) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Module Sequence Grouped by Onboarding Stage */}
+        {/* Left: Clean Video Playlist */}
         <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">Curriculum Sequence</h2>
+            <h2 className="text-sm font-semibold text-slate-900">Training Videos</h2>
             <span className="font-mono text-xs text-slate-500 tabular-nums">
-              {trackVideos.length} levels
+              {trackVideos.length} video{trackVideos.length === 1 ? '' : 's'}
             </span>
           </div>
 
           <div className="divide-y divide-slate-200">
-            {stageGroups.map((group) => (
+            {sidebarSections.map((group) => (
               <div key={group.key}>
-                <div className="px-5 py-2.5 bg-slate-50 flex items-center justify-between text-xs font-semibold text-[#0D2C45]">
-                  <span>{group.heading}</span>
-                  <span className="font-mono text-slate-500 tabular-nums">
-                    {group.passedCount}/{group.items.length} passed
-                  </span>
-                </div>
+                {group.heading && (
+                  <div className="px-5 py-2.5 bg-slate-50 flex items-center justify-between text-xs font-semibold text-[#0D2C45]">
+                    <span>{group.heading}</span>
+                    <span className="font-mono text-slate-500 tabular-nums">
+                      {group.passedCount}/{group.items.length}
+                    </span>
+                  </div>
+                )}
                 {group.key === 'post_onboarding' &&
                   requiresSalesContractForPost &&
                   !isSalesContractSigned && (
@@ -443,7 +753,6 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                 <div className="divide-y divide-slate-100">
                   {group.items.map((video) => {
                     const globalIdx = trackVideos.findIndex((v) => v.id === video.id);
-                    const trackOrderNum = getVideoOrderForTrack(video, track);
                     const unlocked = Boolean(unlockedMap[video.id]);
                     const prog = progressMap[video.id];
                     const isPassed = Boolean(prog?.passed);
@@ -453,6 +762,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                       requiresSalesContractForPost &&
                       video.onboardingStage === 'post_onboarding' &&
                       !isSalesContractSigned;
+                    const deadline = deadlineMap[video.id];
+                    const isVideoOverdue =
+                      !(isAdmin && adminUnlockAll) && Boolean(deadline?.isOverdue);
+                    const isDueSoon =
+                      !(isAdmin && adminUnlockAll) && deadline?.state === 'due_soon';
+                    const hasCert = video.certificateTrigger !== 'none';
 
                     return (
                       <button
@@ -460,17 +775,23 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                         type="button"
                         disabled={!unlocked}
                         onClick={() => unlocked && setSelectedVideoId(video.id)}
-                        className={`w-full text-left px-5 py-4 transition-colors flex items-start gap-3.5 ${
+                        className={`w-full text-left px-5 py-4 transition-colors flex items-start gap-3 ${
                           isSelected
-                            ? 'bg-teal-50/70'
-                            : unlocked
-                              ? 'hover:bg-slate-50 cursor-pointer'
-                              : 'bg-slate-50/50 opacity-60 cursor-not-allowed'
+                            ? isVideoOverdue
+                              ? 'bg-rose-50/80'
+                              : 'bg-teal-50/70'
+                            : isVideoOverdue
+                              ? 'bg-rose-50/40 hover:bg-rose-50/70 cursor-pointer'
+                              : unlocked
+                                ? 'hover:bg-slate-50 cursor-pointer'
+                                : 'bg-slate-50/50 opacity-60 cursor-not-allowed'
                         }`}
                       >
                         <div className="mt-0.5 shrink-0">
                           {isPassed ? (
                             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                          ) : isVideoOverdue ? (
+                            <AlertTriangle className="w-4 h-4 text-rose-600" />
                           ) : unlocked ? (
                             <Play
                               className={`w-4 h-4 ${
@@ -482,39 +803,84 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                           )}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-xs text-slate-500 tabular-nums">
-                              Level {String(globalIdx + 1).padStart(2, '0')} · #{trackOrderNum}
-                            </span>
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-sm font-medium text-slate-900 leading-snug">
+                              <span className="font-mono text-xs text-slate-400 mr-1.5 tabular-nums">
+                                {String(globalIdx + 1).padStart(2, '0')}.
+                              </span>
+                              {video.title}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
                             <span
                               className={`text-xs font-medium whitespace-nowrap ${
                                 isPassed
                                   ? 'text-emerald-700'
-                                  : unlocked
-                                    ? 'text-[#1F6E82]'
-                                    : lockedByContract
-                                      ? 'text-amber-700'
-                                      : 'text-slate-500'
+                                  : isVideoOverdue
+                                    ? 'text-rose-700 font-semibold'
+                                    : isDueSoon
+                                      ? 'text-amber-700 font-semibold'
+                                      : unlocked
+                                        ? 'text-[#1F6E82]'
+                                        : lockedByContract
+                                          ? 'text-amber-700'
+                                          : 'text-slate-500'
                               }`}
                             >
                               {isPassed
-                                ? `Passed · ${prog?.bestScore ?? 100}%`
-                                : unlocked
-                                  ? 'Unlocked'
-                                  : lockedByContract
-                                    ? 'Contract Required'
-                                    : 'Locked'}
+                                ? 'Completed'
+                                : isVideoOverdue
+                                  ? 'Overdue'
+                                  : unlocked
+                                    ? deadline && deadline.dueAtMs > 0
+                                      ? `Due in ${formatDeadlineDuration(deadline.remainingMs)}`
+                                      : 'Ready to Watch'
+                                    : lockedByContract
+                                      ? 'Contract Required'
+                                      : 'Locked'}
                             </span>
+
+                            {canShowAdminMeta && (
+                              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                #{getVideoOrderForTrack(video, track)}
+                              </span>
+                            )}
                           </div>
-                          <p className="text-sm font-medium text-slate-900 mt-1 truncate">
-                            {video.title}
-                          </p>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            {video.questions.length} questions · Pass {video.passingScore}%
-                            {video.pdfResources.length > 0
-                              ? ` · ${video.pdfResources.length} PDF${video.pdfResources.length === 1 ? '' : 's'}`
-                              : ''}
-                          </p>
+
+                          {hasCert && (
+                            <p className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 mt-1">
+                              <Award className="w-3 h-3 text-amber-600 shrink-0" />
+                              <span>
+                                {video.certificateTrigger === 'preliminary'
+                                  ? isPassed
+                                    ? 'Preliminary Certificate Ready'
+                                    : 'Issues Preliminary Certificate'
+                                  : isPassed
+                                    ? 'Course Certificate Ready'
+                                    : 'Issues Course Certificate'}
+                              </span>
+                            </p>
+                          )}
+
+                          {!isPassed && isVideoOverdue && deadline && (
+                            <p className="text-[11px] font-medium text-rose-700 mt-1 font-mono tabular-nums">
+                              Overdue by {formatDeadlineDuration(deadline.overdueByMs)}
+                            </p>
+                          )}
+                          {!isPassed &&
+                            !isVideoOverdue &&
+                            unlocked &&
+                            deadline &&
+                            deadline.dueAtMs > 0 && (
+                              <p
+                                className={`text-[11px] mt-1 font-mono tabular-nums ${
+                                  isDueSoon ? 'text-amber-700 font-medium' : 'text-slate-400'
+                                }`}
+                              >
+                                Complete by {formatDueTimestamp(deadline.dueAtMs)}
+                              </p>
+                            )}
                         </div>
                       </button>
                     );
@@ -525,17 +891,17 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
           </div>
         </aside>
 
-        {/* Right: Video Player, Optional PDFs & Questionnaire */}
+        {/* Right: Single-Window Sequential Experience (Watch Video -> Questionnaire -> Next Video) */}
         {!activeVideo && requiresSalesContractForPost && !isSalesContractSigned && (
           <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-10 text-center space-y-4">
             <FileSignature className="w-9 h-9 text-amber-600 mx-auto" />
             <div className="space-y-1.5">
               <h2 className="text-base font-bold text-slate-900">
-                Sign Your Sales Contractor Agreement to Begin After-Onboarding Training
+                Sign Your Sales Contractor Agreement to Continue
               </h2>
               <p className="text-sm text-slate-600 max-w-md mx-auto">
-                All currently published videos in the Sales Window belong to the After-Onboarding
-                stage and unlock immediately once you sign and submit your contractor agreement.
+                The remaining training videos unlock immediately once you sign and submit your
+                contractor agreement.
               </p>
             </div>
             {onOpenSalesContract && (
@@ -550,306 +916,512 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
             )}
           </div>
         )}
+
         {activeVideo && (
-          <div className="lg:col-span-8 space-y-6">
-            {/* Video Player Surface */}
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                    <span className="font-mono tabular-nums">
-                      Level {String(activeVideoIndex + 1).padStart(2, '0')} · Order #
-                      {getVideoOrderForTrack(activeVideo, track)}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-medium text-[#0D2C45]">
-                      {formatStageLabel(activeVideo.onboardingStage)}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate max-w-xs">
-                      {formatVideoAudiencesSummary(activeVideo)}
-                    </span>
-                    {activeProgress && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                          <Clock className="w-3 h-3" />
-                          {formatDuration(activeProgress.watchSeconds)} watched
-                        </span>
-                      </>
-                    )}
-                  </div>
-                  <h2 className="text-lg font-bold text-slate-900 mt-1">{activeVideo.title}</h2>
-                </div>
-
-                <a
-                  href={getDriveExternalUrl(activeVideo.driveFileId)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <span>Open in Drive</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              </div>
-
-              {/* Embedded Google Drive Player */}
-              <div className="aspect-video w-full bg-slate-950">
-                <iframe
-                  key={activeVideo.id}
-                  src={getDrivePreviewUrl(activeVideo.driveFileId)}
-                  title={activeVideo.title}
-                  className="w-full h-full border-0"
-                  allow="autoplay; encrypted-media; fullscreen"
-                  allowFullScreen
-                />
-              </div>
-
-              {activeVideo.description && (
-                <div className="px-6 py-4 border-t border-slate-100 text-sm text-slate-600 leading-relaxed">
-                  {activeVideo.description}
-                </div>
-              )}
-
-              {/* Post-Watch Popup Action Bar (when configured for after_video_watch or both) */}
-              {activeShowsWatchPopupButton && (
-                <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
-                  <span className="text-xs text-slate-600 flex items-center gap-1.5">
-                    <MessageSquareText className="w-4 h-4 text-[#1F6E82]" />
-                    <span>
-                      Finished watching this video? Open the trainer&apos;s post-video notes and
-                      downloads.
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCompletionModalSource('video');
-                      setCompletionModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <span>I&apos;ve Finished Watching — View Notes</span>
-                  </button>
-                </div>
-              )}
-
-              {/* Optional Reference PDF Downloads */}
-              {activeVideo.pdfResources.length > 0 && (
-                <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/50 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                      <FileText className="w-4 h-4 text-[#1F6E82]" />
-                      <span>Downloadable Reference PDFs</span>
-                    </h3>
-                    <span className="font-mono text-xs text-slate-500 tabular-nums">
-                      {activeVideo.pdfResources.length} file
-                      {activeVideo.pdfResources.length === 1 ? '' : 's'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {activeVideo.pdfResources.map((pdf, idx) => {
-                      const urls = resolvePdfActionUrls(pdf.url);
-                      return (
-                        <div
-                          key={`${pdf.url}-${idx}`}
-                          className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-900 truncate">
-                              {pdf.title}
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              {urls.isDriveLink ? 'Google Drive PDF' : 'PDF Document'}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <a
-                              href={urls.viewUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="px-2 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 transition-colors"
-                            >
-                              View
-                            </a>
-                            <a
-                              href={urls.downloadUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              download
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-[#0D2C45] rounded hover:bg-[#143d5e] transition-colors"
-                            >
-                              <Download className="w-3 h-3" />
-                              <span>Download</span>
-                            </a>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Questionnaire Assessment Panel */}
-            <div className="bg-white border border-slate-200 rounded-xl p-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 pb-4 mb-6 border-b border-slate-100">
-                <div>
-                  <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-                    <HelpCircle className="w-4 h-4 text-[#1F6E82]" />
-                    <span>Module Questionnaire</span>
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    {activeVideo.questions.length > 0
-                      ? `Score at least ${activeVideo.passingScore}% across ${activeVideo.questions.length} questions to unlock the next level.`
-                      : 'No questions configured for this video. Confirm completion to continue.'}
-                  </p>
-                </div>
-
-                {activeProgress && activeProgress.attempts > 0 && (
-                  <div className="text-right text-xs text-slate-600 font-mono tabular-nums">
-                    <span>Best: {activeProgress.bestScore}%</span>
-                    <span className="mx-2 text-slate-300">/</span>
-                    <span>Attempts: {activeProgress.attempts}</span>
-                  </div>
-                )}
-              </div>
-
-              {(quizResult || activeProgress?.passed) && (
-                <div
-                  className={`mb-6 p-4 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-                    isActivePassed
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                      : 'bg-amber-50 border-amber-200 text-amber-900'
-                  }`}
-                >
-                  <div>
-                    <p className="text-sm font-semibold">
-                      {quizResult
-                        ? quizResult.passed
-                          ? `Passed (${quizResult.score}% · ${quizResult.correctCount}/${quizResult.totalQuestions} correct)`
-                          : `Score ${quizResult.score}% (${quizResult.correctCount}/${quizResult.totalQuestions} correct) — ${activeVideo.passingScore}% required`
-                        : `Module Completed (Best Score: ${activeProgress?.bestScore ?? 100}%)`}
-                    </p>
-                    <p className="text-xs mt-0.5 opacity-90">
-                      {isActivePassed
-                        ? nextVideo
-                          ? nextVideoLockedByContract
-                            ? `Sign your Sales Contractor Agreement to unlock After-Onboarding: ${nextVideo.title}`
-                            : `Next level unlocked: ${nextVideo.title}`
-                          : 'You have completed all modules currently in this track.'
-                        : 'Review the video and adjust your answers to pass.'}
-                    </p>
+          <div ref={mainStageRef} className="lg:col-span-8">
+            {viewStage === 'watch' ? (
+              /* ==================== STEP 1: WATCH VIDEO ==================== */
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      <span className="font-semibold text-[#1F6E82]">
+                        Step 1 of 2 · Watch Video
+                      </span>
+                      {canShowAdminMeta && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {formatStageLabel(activeVideo.onboardingStage)} · #
+                            {getVideoOrderForTrack(activeVideo, track)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <h2 className="text-lg font-bold text-slate-900 mt-1">{activeVideo.title}</h2>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {quizResult && !quizResult.passed && (
+                    {isActivePassed && activeCertificateKind && (
                       <button
                         type="button"
-                        onClick={handleRetake}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 transition-colors cursor-pointer"
+                        disabled={downloadingCert}
+                        onClick={() => void handleDownloadActiveCertificate()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors cursor-pointer"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Retake</span>
+                        <Award className="w-3.5 h-3.5 text-amber-700" />
+                        <span>
+                          {downloadingCert ? 'Generating PDF...' : 'Download Certificate'}
+                        </span>
                       </button>
                     )}
-                    {isActivePassed && activeHasPopupContent && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCompletionModalSource('quiz');
-                          setCompletionModalOpen(true);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white border border-emerald-300 text-emerald-900 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <MessageSquareText className="w-3.5 h-3.5" />
-                        <span>View Notes &amp; PDFs</span>
-                      </button>
-                    )}
-                    {isActivePassed && nextVideo && !nextVideoLockedByContract && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedVideoId(nextVideo.id)}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <span>Continue to Next Video</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    {isActivePassed && nextVideoLockedByContract && onOpenSalesContract && (
-                      <button
-                        type="button"
-                        onClick={onOpenSalesContract}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0D2C45] text-white rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap cursor-pointer"
-                      >
-                        <FileSignature className="w-3.5 h-3.5" />
-                        <span>Sign Contract to Unlock Next</span>
-                      </button>
+                    {isActivePassed && (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Completed</span>
+                      </span>
                     )}
                   </div>
                 </div>
-              )}
 
-              {quizError && (
-                <div className="mb-5 p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
-                  {quizError}
-                </div>
-              )}
-
-              <form onSubmit={handleSubmitQuiz} className="space-y-6">
-                {activeVideo.questions.map((q, qIdx) => (
-                  <fieldset key={qIdx} className="space-y-2.5">
-                    <legend className="text-sm font-medium text-slate-900">
-                      <span className="font-mono text-xs text-slate-500 mr-2 tabular-nums">
-                        Q{qIdx + 1}.
-                      </span>
-                      {q.question}
-                    </legend>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                      {q.options.map((opt, oIdx) => {
-                        const checked = selectedAnswers[qIdx] === oIdx;
-                        return (
-                          <label
-                            key={oIdx}
-                            className={`flex items-start gap-2.5 p-3 rounded-lg border text-sm transition-colors cursor-pointer ${
-                              checked
-                                ? 'bg-teal-50 border-[#1F6E82] text-slate-900'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                {/* 24-Hour Per-Video Deadline Strip */}
+                {activeDeadline &&
+                  !isActivePassed &&
+                  !(isAdmin && adminUnlockAll) &&
+                  activeDeadline.dueAtMs > 0 && (
+                    <div
+                      className={`px-6 py-2.5 border-b text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        activeDeadline.isOverdue
+                          ? 'bg-rose-50 border-rose-200 text-rose-900'
+                          : activeDeadline.state === 'due_soon'
+                            ? 'bg-amber-50 border-amber-200 text-amber-900'
+                            : 'bg-slate-50 border-slate-100 text-slate-700'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-semibold">
+                        {activeDeadline.isOverdue ? (
+                          <AlertTriangle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                        ) : (
+                          <Clock
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              activeDeadline.state === 'due_soon'
+                                ? 'text-amber-700'
+                                : 'text-[#1F6E82]'
                             }`}
+                          />
+                        )}
+                        <span>
+                          {activeDeadline.isOverdue
+                            ? `Overdue by ${formatDeadlineDuration(activeDeadline.overdueByMs)} — Please finish watching and complete the questionnaire immediately`
+                            : `24-Hour Completion Window: ${formatDeadlineDuration(activeDeadline.remainingMs)} remaining`}
+                        </span>
+                      </span>
+                      <span className="font-mono tabular-nums text-[11px] opacity-85">
+                        Due {formatDueTimestamp(activeDeadline.dueAtMs)}
+                      </span>
+                    </div>
+                  )}
+
+                {/* Seamless Video Player — Native Autoplay Stream or Clean Embedded Drive Player (Zero Blocking Text) */}
+                <div className="aspect-video w-full bg-slate-950 relative flex items-center justify-center overflow-hidden">
+                  {streamMode === 'loading' && (
+                    <div className="w-8 h-8 rounded-full border-2 border-slate-700 border-t-teal-400 animate-spin" />
+                  )}
+
+                  {streamMode === 'native' && directStreamUrl && (
+                    <>
+                      <video
+                        ref={videoElementRef}
+                        key={activeVideo.id}
+                        src={directStreamUrl}
+                        autoPlay
+                        controls
+                        controlsList="nodownload"
+                        playsInline
+                        preload="auto"
+                        onLoadedData={triggerAutoplay}
+                        onVolumeChange={(e) => {
+                          if (!e.currentTarget.muted) {
+                            setAutoplayMuted(false);
+                          }
+                        }}
+                        onEnded={() => {
+                          if (!isActivePassed) {
+                            handleProceedToQuestionnaire();
+                          }
+                        }}
+                        onError={() => {
+                          setStreamMode('drive_embed');
+                        }}
+                        className="w-full h-full object-contain bg-black"
+                      />
+                      {autoplayMuted && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const el = videoElementRef.current;
+                            if (el) {
+                              el.muted = false;
+                              void el.play().catch(() => {});
+                            }
+                            setAutoplayMuted(false);
+                          }}
+                          className="absolute top-4 right-4 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D2C45]/95 border border-white/20 rounded-lg shadow-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
+                        >
+                          <Volume2 className="w-4 h-4 text-teal-300" />
+                          <span>Unmute Audio</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {streamMode === 'drive_embed' && (
+                    <iframe
+                      key={`drive-${activeVideo.id}`}
+                      src={getDriveAutoplayPreviewUrl(activeVideo.driveFileId)}
+                      title={activeVideo.title}
+                      className="w-full h-full border-0 bg-black"
+                      allow="autoplay; encrypted-media; fullscreen"
+                      allowFullScreen
+                    />
+                  )}
+                </div>
+
+                {activeVideo.description && (
+                  <div className="px-6 py-4 border-t border-slate-100 text-sm text-slate-600 leading-relaxed">
+                    {activeVideo.description}
+                  </div>
+                )}
+
+                {/* Optional Reference PDF Downloads (no Google Drive branding) */}
+                {activeVideo.pdfResources.length > 0 && (
+                  <div className="px-6 py-4 border-t border-slate-200 bg-slate-50/50 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                        <FileText className="w-4 h-4 text-[#1F6E82]" />
+                        <span>Reference Materials</span>
+                      </h3>
+                      <span className="font-mono text-xs text-slate-500 tabular-nums">
+                        {activeVideo.pdfResources.length} file
+                        {activeVideo.pdfResources.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {activeVideo.pdfResources.map((pdf, idx) => {
+                        const urls = resolvePdfActionUrls(pdf.url);
+                        return (
+                          <div
+                            key={`${pdf.url}-${idx}`}
+                            className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-3"
                           >
-                            <input
-                              type="radio"
-                              name={`question-${activeVideo.id}-${qIdx}`}
-                              value={oIdx}
-                              checked={checked}
-                              onChange={() => handleSelectOption(qIdx, oIdx)}
-                              className="mt-0.5 accent-[#0D2C45] shrink-0"
-                            />
-                            <span className="leading-snug">{opt}</span>
-                          </label>
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-slate-900 truncate">
+                                {pdf.title}
+                              </p>
+                              <p className="text-[11px] text-slate-500">PDF Document</p>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <a
+                                href={urls.viewUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 transition-colors"
+                              >
+                                View
+                              </a>
+                              <a
+                                href={urls.downloadUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                download
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-[#0D2C45] rounded hover:bg-[#143d5e] transition-colors"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>Download</span>
+                              </a>
+                            </div>
+                          </div>
                         );
                       })}
                     </div>
-                  </fieldset>
-                ))}
+                  </div>
+                )}
 
-                <div className="pt-2 flex items-center justify-end gap-3">
-                  <button
-                    type="submit"
-                    disabled={submittingQuiz}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors cursor-pointer"
-                  >
-                    <span>
-                      {submittingQuiz
-                        ? 'Submitting...'
-                        : activeVideo.questions.length === 0
-                          ? 'Mark Completed & Unlock Next'
-                          : 'Submit Questionnaire'}
-                    </span>
-                  </button>
+                {/* Sequential Next Step Action Bar: Proceeds to Questionnaire in the same window */}
+                <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600">
+                    {activeVideo.questions.length > 0 ? (
+                      <span>
+                        Finished watching? Proceed to the{' '}
+                        <strong className="text-slate-900">
+                          {activeVideo.questions.length}-question assessment
+                        </strong>{' '}
+                        to unlock the next video.
+                      </span>
+                    ) : (
+                      <span>
+                        Finished watching? Confirm completion to unlock the next video.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {activeShowsWatchPopupButton && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompletionModalSource('video');
+                          setCompletionModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+                      >
+                        <MessageSquareText className="w-3.5 h-3.5 text-[#1F6E82]" />
+                        <span>View Notes</span>
+                      </button>
+                    )}
+
+                    {isActivePassed && nextVideo && !nextVideoLockedByContract && (
+                      <button
+                        type="button"
+                        onClick={handleAdvanceToNextVideo}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer"
+                      >
+                        <span>Next Video</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={submittingQuiz}
+                      onClick={handleProceedToQuestionnaire}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <span>
+                        {submittingQuiz
+                          ? 'Saving...'
+                          : activeVideo.questions.length > 0
+                            ? isActivePassed
+                              ? 'Open Questionnaire'
+                              : 'Finished Watching — Start Questionnaire'
+                            : isActivePassed
+                              ? 'Completed'
+                              : 'Finished Watching — Complete Video'}
+                      </span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </form>
-            </div>
+              </div>
+            ) : (
+              /* ==================== STEP 2: QUESTIONNAIRE (IN SAME WINDOW) ==================== */
+              <div className="bg-white border border-slate-200 rounded-xl p-6">
+                <div className="flex flex-wrap items-start justify-between gap-4 pb-4 mb-6 border-b border-slate-100">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs text-[#1F6E82] font-semibold">
+                      <HelpCircle className="w-3.5 h-3.5" />
+                      <span>Step 2 of 2 · Module Questionnaire</span>
+                    </div>
+                    <h2 className="text-lg font-bold text-slate-900 mt-1">{activeVideo.title}</h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {activeVideo.questions.length > 0
+                        ? `Score at least ${activeVideo.passingScore}% across ${activeVideo.questions.length} questions to unlock the next video.`
+                        : 'Confirm video completion to continue.'}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-3 shrink-0">
+                    {activeProgress && activeProgress.attempts > 0 && (
+                      <div className="text-right text-xs text-slate-500 font-mono tabular-nums">
+                        <span>Best: {activeProgress.bestScore}%</span>
+                        <span className="mx-1.5 text-slate-300">/</span>
+                        <span>Attempts: {activeProgress.attempts}</span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setViewStage('watch')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Rewatch Video</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Result & Certificate Panel */}
+                {(quizResult || activeProgress?.passed) && (
+                  <div
+                    className={`mb-6 p-4 rounded-xl border space-y-3 ${
+                      isActivePassed
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                        : 'bg-amber-50 border-amber-200 text-amber-950'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <p className="text-sm font-semibold">
+                          {quizResult
+                            ? quizResult.passed
+                              ? `Passed (${quizResult.score}% · ${quizResult.correctCount}/${quizResult.totalQuestions} correct)`
+                              : `Score ${quizResult.score}% (${quizResult.correctCount}/${quizResult.totalQuestions} correct) — ${activeVideo.passingScore}% required`
+                            : `Completed (Best Score: ${activeProgress?.bestScore ?? 100}%)`}
+                        </p>
+                        <p className="text-xs mt-0.5 opacity-90">
+                          {isActivePassed
+                            ? nextVideo
+                              ? nextVideoLockedByContract
+                                ? `Sign your Sales Contractor Agreement to unlock the next video: ${nextVideo.title}`
+                                : `Next video unlocked: ${nextVideo.title}`
+                              : 'You have completed all assigned videos in this track.'
+                            : 'You can rewatch the video or retake the questionnaire to pass.'}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {quizResult && !quizResult.passed && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setViewStage('watch')}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 transition-colors cursor-pointer"
+                            >
+                              <ArrowLeft className="w-3.5 h-3.5" />
+                              <span>Rewatch Video</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleRetake}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800 transition-colors cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Retake Quiz</span>
+                            </button>
+                          </>
+                        )}
+
+                        {isActivePassed && activeHasPopupContent && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCompletionModalSource('quiz');
+                              setCompletionModalOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white border border-emerald-300 text-emerald-900 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <MessageSquareText className="w-3.5 h-3.5" />
+                            <span>View Notes &amp; PDFs</span>
+                          </button>
+                        )}
+
+                        {isActivePassed && nextVideo && !nextVideoLockedByContract && (
+                          <button
+                            type="button"
+                            onClick={handleAdvanceToNextVideo}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <span>Continue to Next Video</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+
+                        {isActivePassed && nextVideoLockedByContract && onOpenSalesContract && (
+                          <button
+                            type="button"
+                            onClick={onOpenSalesContract}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0D2C45] text-white rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <FileSignature className="w-3.5 h-3.5" />
+                            <span>Sign Contract to Unlock Next</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Earned Certificate Download Card */}
+                    {isActivePassed && activeCertificateKind && (
+                      <div className="pt-3 border-t border-emerald-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5">
+                          <Award className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                          <div>
+                            <p className="text-xs font-bold text-slate-900">
+                              Certificate Earned: {activeCertificateTitle}
+                            </p>
+                            <p className="text-[11px] text-emerald-900 mt-0.5">
+                              Issued to <strong>{learnerDisplayName}</strong> · Certificate ID:{' '}
+                              <span className="font-mono">
+                                {buildCertificateId(user.uid, activeVideo.id, activeCertificateKind)}
+                              </span>
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={downloadingCert}
+                          onClick={() => void handleDownloadActiveCertificate()}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>
+                            {downloadingCert ? 'Preparing PDF...' : 'Download Certificate (PDF)'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+
+                    {emailDispatchNote && (
+                      <p className="text-[11px] text-emerald-800 pt-1">{emailDispatchNote}</p>
+                    )}
+                  </div>
+                )}
+
+                {quizError && (
+                  <div className="mb-5 p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+                    {quizError}
+                  </div>
+                )}
+
+                {/* Render Questions Form (hidden after fresh pass unless user wants to review/retake) */}
+                {(!quizResult || !quizResult.passed) && activeVideo.questions.length > 0 && (
+                  <form onSubmit={handleSubmitQuiz} className="space-y-6">
+                    {activeVideo.questions.map((q, qIdx) => (
+                      <fieldset key={qIdx} className="space-y-2.5">
+                        <legend className="text-sm font-medium text-slate-900">
+                          <span className="font-mono text-xs text-slate-500 mr-2 tabular-nums">
+                            Q{qIdx + 1}.
+                          </span>
+                          {q.question}
+                        </legend>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                          {q.options.map((opt, oIdx) => {
+                            const checked = selectedAnswers[qIdx] === oIdx;
+                            return (
+                              <label
+                                key={oIdx}
+                                className={`flex items-start gap-2.5 p-3 rounded-lg border text-sm transition-colors cursor-pointer ${
+                                  checked
+                                    ? 'bg-teal-50 border-[#1F6E82] text-slate-900'
+                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                <input
+                                  type="radio"
+                                  name={`question-${activeVideo.id}-${qIdx}`}
+                                  value={oIdx}
+                                  checked={checked}
+                                  onChange={() => handleSelectOption(qIdx, oIdx)}
+                                  className="mt-0.5 accent-[#0D2C45] shrink-0"
+                                />
+                                <span className="leading-snug">{opt}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </fieldset>
+                    ))}
+
+                    <div className="pt-2 flex items-center justify-between gap-3 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => setViewStage('watch')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Back to Video</span>
+                      </button>
+
+                      <button
+                        type="submit"
+                        disabled={submittingQuiz}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        <span>{submittingQuiz ? 'Submitting...' : 'Submit Answers'}</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -864,19 +1436,16 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
             className="bg-white border border-slate-200 rounded-xl max-w-xl w-full max-h-[85vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-start justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#1F6E82]">
-                    {completionModalSource === 'quiz'
-                      ? 'Assessment Cleared'
-                      : 'Post-Video Notes & Resources'}
-                  </p>
-                  <h2 className="text-base font-bold text-slate-900 mt-0.5">
-                    {activeVideo.completionPopupTitle.trim() || activeVideo.title}
-                  </h2>
-                </div>
+            <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
+              <div>
+                <p className="text-xs font-semibold text-[#1F6E82]">
+                  {completionModalSource === 'quiz'
+                    ? 'Module Completed'
+                    : 'Post-Video Notes & Downloads'}
+                </p>
+                <h2 className="text-base font-bold text-slate-900 mt-0.5">
+                  {activeVideo.completionPopupTitle.trim() || activeVideo.title}
+                </h2>
               </div>
               <button
                 type="button"
@@ -884,45 +1453,43 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                 className="p-1 text-slate-400 hover:text-slate-900 cursor-pointer"
                 aria-label="Close popup"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="p-6 overflow-y-auto space-y-5">
-              {activeVideo.completionPopupText.trim().length > 0 && (
+              {activeVideo.completionPopupText.trim() && (
                 <div className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
                   {activeVideo.completionPopupText}
                 </div>
               )}
 
               {activeVideo.pdfResources.length > 0 && (
-                <div className="space-y-2.5 pt-2 border-t border-slate-100">
-                  <h3 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <div className="space-y-2.5">
+                  <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
                     <FileText className="w-4 h-4 text-[#1F6E82]" />
-                    <span>Downloadable PDF Resources</span>
-                  </h3>
-                  <div className="space-y-2">
+                    <span>Reference Materials</span>
+                  </p>
+                  <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
                     {activeVideo.pdfResources.map((pdf, idx) => {
                       const urls = resolvePdfActionUrls(pdf.url);
                       return (
                         <div
-                          key={`${pdf.url}-modal-${idx}`}
-                          className="border border-slate-200 rounded-lg px-4 py-3 flex items-center justify-between gap-3 bg-slate-50/70"
+                          key={`${pdf.url}-${idx}`}
+                          className="px-4 py-3 flex items-center justify-between gap-3"
                         >
                           <div className="min-w-0">
                             <p className="text-xs font-semibold text-slate-900 truncate">
                               {pdf.title}
                             </p>
-                            <p className="text-[11px] text-slate-500">
-                              {urls.isDriveLink ? 'Google Drive PDF' : 'PDF Download'}
-                            </p>
+                            <p className="text-[11px] text-slate-500">PDF Document</p>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <a
                               href={urls.viewUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors"
+                              className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100"
                             >
                               View
                             </a>
@@ -931,10 +1498,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                               target="_blank"
                               rel="noopener noreferrer"
                               download
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors"
+                              className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold text-white bg-[#0D2C45] rounded hover:bg-[#143d5e]"
                             >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Download PDF</span>
+                              <Download className="w-3 h-3" />
+                              <span>Download</span>
                             </a>
                           </div>
                         </div>
@@ -945,11 +1512,11 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
               )}
             </div>
 
-            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2.5">
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setCompletionModalOpen(false)}
-                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
               >
                 Close
               </button>
@@ -958,25 +1525,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                   type="button"
                   onClick={() => {
                     setCompletionModalOpen(false);
-                    setSelectedVideoId(nextVideo.id);
+                    handleAdvanceToNextVideo();
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer"
                 >
                   <span>Continue to Next Video</span>
                   <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              )}
-              {isActivePassed && nextVideoLockedByContract && onOpenSalesContract && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCompletionModalOpen(false);
-                    onOpenSalesContract();
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
-                >
-                  <FileSignature className="w-3.5 h-3.5" />
-                  <span>Sign Sales Contract</span>
                 </button>
               )}
             </div>

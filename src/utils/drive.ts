@@ -50,6 +50,10 @@ export function getDrivePreviewUrl(fileId: string): string {
   return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
 }
 
+export function getDriveAutoplayPreviewUrl(fileId: string): string {
+  return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview?autoplay=1&rm=minimal`;
+}
+
 export function getDriveExternalUrl(fileId: string): string {
   return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`;
 }

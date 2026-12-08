@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -20,16 +20,26 @@ import {
   videoUsesCustomTrack,
 } from '../services/firestoreService';
 import type {
+  AccessRequestRecord,
   EngagementEvent,
   LoginAccessRole,
   LoginLogRecord,
   LoginStatus,
   OnboardingStage,
+  SalesContractRecord,
   TeamAccessRecord,
   TrainingVideo,
+  UserProfileRecord,
   UserVideoProgress,
 } from '../types';
 import { exportAnalyticsWorkbook, exportIndividualUserReport } from '../utils/excelParser';
+import {
+  computeSequentialVideoDeadlines,
+  formatDeadlineDuration,
+  formatDueTimestamp,
+  resolveLearnerClockAnchorMs,
+  type VideoDeadlineState,
+} from '../utils/trainingDeadlines';
 import {
   formatSegmentLabel,
   formatStageLabel,
@@ -42,6 +52,9 @@ interface AnalyticsDashboardProps {
   engagementEvents: EngagementEvent[];
   loginLogs: LoginLogRecord[];
   teamAccessList: TeamAccessRecord[];
+  userProfiles?: UserProfileRecord[];
+  accessRequests?: AccessRequestRecord[];
+  salesContracts?: SalesContractRecord[];
 }
 
 type AudienceFilter = 'all' | 'operations' | 'sales' | 'custom';
@@ -58,6 +71,7 @@ type ActivityLogFilter =
 
 type DefaulterFilter =
   | 'all'
+  | 'overdue_24h'
   | 'all_defaulters'
   | 'not_started'
   | 'stuck_pre'
@@ -73,7 +87,13 @@ type LearnerStageStatus =
   | 'post_onboarding'
   | 'completed';
 
-type VideoLearnerStatus = 'passed' | 'failed_attempt' | 'in_progress' | 'unlocked' | 'locked';
+type VideoLearnerStatus =
+  | 'passed'
+  | 'overdue'
+  | 'failed_attempt'
+  | 'in_progress'
+  | 'unlocked'
+  | 'locked';
 
 interface LearnerVideoDetail {
   video: TrainingVideo;
@@ -87,6 +107,11 @@ interface LearnerVideoDetail {
   passed: boolean;
   completedAtMs: number;
   lastAccessedMs: number;
+  dueAtMs: number;
+  isOverdue: boolean;
+  overdueByMs: number;
+  remainingMs: number;
+  deadlineState: VideoDeadlineState;
 }
 
 interface LearnerReport {
@@ -113,6 +138,10 @@ interface LearnerReport {
   postPassed: number;
   postRemaining: number;
   currentStage: LearnerStageStatus;
+  overdueCount: number;
+  isOverdueDefaulter: boolean;
+  firstOverdueTitle: string | null;
+  maxOverdueByMs: number;
   isDefaulter: boolean;
   isNotStarted: boolean;
   isStuckPre: boolean;
@@ -234,6 +263,8 @@ function videoStatusLabel(status: VideoLearnerStatus): string {
   switch (status) {
     case 'passed':
       return 'Passed';
+    case 'overdue':
+      return 'Overdue (>24h)';
     case 'failed_attempt':
       return 'Failed Quiz Attempt';
     case 'in_progress':
@@ -249,6 +280,8 @@ function videoStatusTextClass(status: VideoLearnerStatus): string {
   switch (status) {
     case 'passed':
       return 'text-emerald-700 font-semibold';
+    case 'overdue':
+      return 'text-rose-700 font-semibold';
     case 'failed_attempt':
       return 'text-rose-700 font-semibold';
     case 'in_progress':
@@ -289,12 +322,21 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
   engagementEvents,
   loginLogs,
   teamAccessList,
+  userProfiles = [],
+  accessRequests = [],
+  salesContracts = [],
 }) => {
   const [activeView, setActiveView] = useState<AnalyticsViewTab>('users');
   const [audienceFilter, setAudienceFilter] = useState<AudienceFilter>('all');
   const [stageFilter, setStageFilter] = useState<'all' | OnboardingStage>('all');
   const [defaulterFilter, setDefaulterFilter] = useState<DefaulterFilter>('all');
   const [learnerSearch, setLearnerSearch] = useState('');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const interval = window.setInterval(() => setNowMs(Date.now()), 60000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   // Activity Logs tab filters
   const [logFilter, setLogFilter] = useState<ActivityLogFilter>('all');
@@ -308,6 +350,42 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
   const [videoModalOnlyPending, setVideoModalOnlyPending] = useState(false);
 
   const sortedAllVideos = useMemo(() => sortTrainingVideos(videos), [videos]);
+
+  const teamAccessByEmail = useMemo(() => {
+    const map = new Map<string, TeamAccessRecord>();
+    teamAccessList.forEach((m) => {
+      const email = normalizeEmail(m.email);
+      if (email) map.set(email, m);
+    });
+    return map;
+  }, [teamAccessList]);
+
+  const userProfileByEmail = useMemo(() => {
+    const map = new Map<string, UserProfileRecord>();
+    userProfiles.forEach((u) => {
+      const email = normalizeEmail(u.email);
+      if (email) map.set(email, u);
+    });
+    return map;
+  }, [userProfiles]);
+
+  const accessRequestByEmail = useMemo(() => {
+    const map = new Map<string, AccessRequestRecord>();
+    accessRequests.forEach((r) => {
+      const email = normalizeEmail(r.email);
+      if (email) map.set(email, r);
+    });
+    return map;
+  }, [accessRequests]);
+
+  const salesContractByEmail = useMemo(() => {
+    const map = new Map<string, SalesContractRecord>();
+    salesContracts.forEach((c) => {
+      const email = normalizeEmail(c.email);
+      if (email) map.set(email, c);
+    });
+    return map;
+  }, [salesContracts]);
 
   const scopedVideos = useMemo(() => {
     return sortedAllVideos.filter((v) => {
@@ -435,7 +513,6 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       }
     });
 
-    const nowMs = Date.now();
     const reports: LearnerReport[] = [];
 
     roster.forEach((member) => {
@@ -443,6 +520,31 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         const assigned = userHasVideoAssignment(v, member);
         if (assigned) return true;
         return progressByEmailAndVideo.has(`${member.email}::${v.id}`);
+      });
+
+      const userLoginLogs = loginLogsByEmail.get(member.email) ?? [];
+      const userLearningLogs = learningLogsByEmail.get(member.email) ?? [];
+      const memberProgressMap: Record<string, UserVideoProgress | undefined> = {};
+      memberVideos.forEach((v) => {
+        memberProgressMap[v.id] = progressByEmailAndVideo.get(`${member.email}::${v.id}`);
+      });
+
+      const anchorMs = resolveLearnerClockAnchorMs({
+        teamAccess: teamAccessByEmail.get(member.email) ?? null,
+        accessRequest: accessRequestByEmail.get(member.email) ?? null,
+        userProfile: userProfileByEmail.get(member.email) ?? null,
+        loginLogs: userLoginLogs,
+      });
+
+      const memberContract = salesContractByEmail.get(member.email) ?? null;
+      const enforceSalesContractGate = member.salesAccess && !member.operationsAccess;
+      const deadlines = computeSequentialVideoDeadlines({
+        orderedVideos: memberVideos,
+        progressByVideoId: memberProgressMap,
+        anchorMs,
+        nowMs,
+        enforceSalesContractGate,
+        salesContract: memberContract,
       });
 
       const details: LearnerVideoDetail[] = [];
@@ -456,9 +558,12 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       let totalWatchSeconds = 0;
       const attemptedScores: number[] = [];
       let lastAccessedMs = 0;
+      let overdueCount = 0;
+      let firstOverdueTitle: string | null = null;
+      let maxOverdueByMs = 0;
 
       memberVideos.forEach((video, idx) => {
-        const prog = progressByEmailAndVideo.get(`${member.email}::${video.id}`);
+        const prog = memberProgressMap[video.id];
         const passed = Boolean(prog?.passed);
         const attempts = prog?.attempts ?? 0;
         const viewCount = prog?.viewCount ?? 0;
@@ -467,10 +572,21 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         const lastScore = prog?.lastScore ?? 0;
         const completedAtMs = prog?.completedAt ? prog.completedAt.toMillis() : 0;
         const accessedMs = prog?.lastAccessedAt ? prog.lastAccessedAt.toMillis() : 0;
+        const dl = deadlines[video.id];
+        const isOverdue = Boolean(dl?.isOverdue);
+        const overdueByMs = dl?.overdueByMs ?? 0;
+
+        if (isOverdue) {
+          overdueCount += 1;
+          if (!firstOverdueTitle) firstOverdueTitle = video.title;
+          if (overdueByMs > maxOverdueByMs) maxOverdueByMs = overdueByMs;
+        }
 
         let status: VideoLearnerStatus;
         if (passed) {
           status = 'passed';
+        } else if (isOverdue) {
+          status = 'overdue';
         } else if (attempts > 0) {
           status = 'failed_attempt';
         } else if (viewCount > 0 || watchSeconds > 0) {
@@ -511,6 +627,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           passed,
           completedAtMs,
           lastAccessedMs: accessedMs,
+          dueAtMs: dl?.dueAtMs ?? 0,
+          isOverdue,
+          overdueByMs,
+          remainingMs: dl?.remainingMs ?? 0,
+          deadlineState: dl?.state ?? 'on_track',
         });
 
         prevPassed = prevPassed && passed;
@@ -555,11 +676,12 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         currentStage = 'post_onboarding';
       }
 
+      const isOverdueDefaulter = overdueCount > 0;
       const isDefaulter = assignedTotal > 0 && remainingCount > 0;
       const isNotStarted = isDefaulter && startedCount === 0 && passedCount === 0;
       const isStuckPre = isDefaulter && preRemaining > 0;
       const isPendingPost = isDefaulter && preRemaining === 0 && postRemaining > 0;
-      const hasFailedQuiz = details.some((d) => d.status === 'failed_attempt');
+      const hasFailedQuiz = details.some((d) => d.attempts > 0 && !d.passed);
       const isInactive7d =
         isDefaulter && (lastAccessedMs === 0 || nowMs - lastAccessedMs > SEVEN_DAYS_MS);
 
@@ -568,20 +690,20 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         defaulterReason = 'No Videos Assigned';
       } else if (!isDefaulter) {
         defaulterReason = 'Compliant';
+      } else if (isOverdueDefaulter) {
+        defaulterReason = `Defaulter — Overdue (>24h · ${formatDeadlineDuration(maxOverdueByMs)} late)`;
       } else if (isNotStarted) {
-        defaulterReason = 'Defaulter — Not Started';
+        defaulterReason = 'Pending — Not Started (Within 24h)';
       } else if (hasFailedQuiz && isStuckPre) {
-        defaulterReason = 'Defaulter — Failed Pre-Onboarding Quiz';
+        defaulterReason = 'Pending — Failed Pre-Onboarding Quiz';
       } else if (isStuckPre) {
-        defaulterReason = 'Defaulter — Pending Before Onboarding';
+        defaulterReason = 'In Progress — Before Onboarding';
       } else if (hasFailedQuiz && isPendingPost) {
-        defaulterReason = 'Defaulter — Failed Post-Onboarding Quiz';
+        defaulterReason = 'Pending — Failed Post-Onboarding Quiz';
       } else {
-        defaulterReason = 'Defaulter — Pending After Onboarding';
+        defaulterReason = 'In Progress — After Onboarding';
       }
 
-      const userLoginLogs = loginLogsByEmail.get(member.email) ?? [];
-      const userLearningLogs = learningLogsByEmail.get(member.email) ?? [];
       const lastLoginMs =
         userLoginLogs.length > 0 && userLoginLogs[0].createdAt
           ? userLoginLogs[0].createdAt.toMillis()
@@ -611,6 +733,10 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         postPassed,
         postRemaining,
         currentStage,
+        overdueCount,
+        isOverdueDefaulter,
+        firstOverdueTitle,
+        maxOverdueByMs,
         isDefaulter,
         isNotStarted,
         isStuckPre,
@@ -632,6 +758,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
     });
 
     return reports.sort((a, b) => {
+      if (a.isOverdueDefaulter !== b.isOverdueDefaulter) return a.isOverdueDefaulter ? -1 : 1;
+      if (a.maxOverdueByMs !== b.maxOverdueByMs) return b.maxOverdueByMs - a.maxOverdueByMs;
       if (a.isDefaulter !== b.isDefaulter) return a.isDefaulter ? -1 : 1;
       if (a.remainingCount !== b.remainingCount) return b.remainingCount - a.remainingCount;
       return a.email.localeCompare(b.email);
@@ -644,6 +772,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
     progressByEmailAndVideo,
     loginLogsByEmail,
     learningLogsByEmail,
+    teamAccessByEmail,
+    accessRequestByEmail,
+    userProfileByEmail,
+    salesContractByEmail,
+    nowMs,
   ]);
 
   const audienceLearners = useMemo(() => {
@@ -658,6 +791,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
   const filterCounts = useMemo(() => {
     return {
       all: audienceLearners.length,
+      overdue_24h: audienceLearners.filter((r) => r.isOverdueDefaulter).length,
       all_defaulters: audienceLearners.filter((r) => r.isDefaulter).length,
       not_started: audienceLearners.filter((r) => r.isNotStarted).length,
       stuck_pre: audienceLearners.filter((r) => r.isStuckPre).length,
@@ -671,6 +805,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
   const filteredLearners = useMemo(() => {
     const q = learnerSearch.trim().toLowerCase();
     return audienceLearners.filter((r) => {
+      if (defaulterFilter === 'overdue_24h' && !r.isOverdueDefaulter) return false;
       if (defaulterFilter === 'all_defaulters' && !r.isDefaulter) return false;
       if (defaulterFilter === 'not_started' && !r.isNotStarted) return false;
       if (defaulterFilter === 'stuck_pre' && !r.isStuckPre) return false;
@@ -933,6 +1068,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         'Before Onboarding (Passed/Total)': `${r.prePassed}/${r.preTotal}`,
         'After Onboarding (Passed/Total)': `${r.postPassed}/${r.postTotal}`,
         'Modules Remaining': r.remainingCount,
+        'Overdue (>24h) Videos': r.overdueCount,
+        '24h Defaulter Tag': r.isOverdueDefaulter ? 'DEFAULTER' : 'On Track',
         'Completion (%)': r.completionPct,
         'Defaulter Status': r.defaulterReason,
         'Total Logins': r.loginCount,
@@ -954,6 +1091,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           'Video Title': d.video.title,
           Audience: formatVideoAudiencesSummary(d.video),
           Status: videoStatusLabel(d.status),
+          '24h Due By': d.dueAtMs ? formatDueTimestamp(d.dueAtMs) : '—',
+          'Overdue By': d.isOverdue ? formatDeadlineDuration(d.overdueByMs) : '—',
           Views: d.viewCount,
           'Watch Time': formatWatchTime(d.watchSeconds),
           Attempts: d.attempts,
@@ -1027,6 +1166,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       'Video Title': d.video.title,
       Audience: formatVideoAudiencesSummary(d.video),
       Status: videoStatusLabel(d.status),
+      '24h Due By': d.dueAtMs ? formatDueTimestamp(d.dueAtMs) : '—',
+      'Overdue By': d.isOverdue ? formatDeadlineDuration(d.overdueByMs) : '—',
       Views: d.viewCount,
       'Watch Time': formatWatchTime(d.watchSeconds),
       'Quiz Attempts': d.attempts,
@@ -1190,14 +1331,14 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
 
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <div className="flex items-center justify-between">
-                <p className="text-xs font-medium text-slate-500">Active Defaulters</p>
+                <p className="text-xs font-medium text-slate-500">24h Overdue Defaulters</p>
                 <AlertTriangle className="w-4 h-4 text-rose-600" />
               </div>
               <p className="font-mono text-2xl font-bold text-rose-700 mt-2 tabular-nums">
-                {filterCounts.all_defaulters}
+                {filterCounts.overdue_24h}
               </p>
               <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
-                {filterCounts.not_started} not started · {filterCounts.inactive_7d} inactive &gt;7d
+                {filterCounts.all_defaulters} total pending · {filterCounts.not_started} not started
               </p>
             </div>
 
@@ -1255,8 +1396,13 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                   [
                     { id: 'all', label: 'All Users', count: filterCounts.all },
                     {
+                      id: 'overdue_24h',
+                      label: 'Defaulters (>24h Overdue)',
+                      count: filterCounts.overdue_24h,
+                    },
+                    {
                       id: 'all_defaulters',
-                      label: 'All Defaulters',
+                      label: 'All Pending',
                       count: filterCounts.all_defaulters,
                     },
                     { id: 'not_started', label: 'Not Started', count: filterCounts.not_started },
@@ -1285,6 +1431,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 ).map((item) => {
                   const active = defaulterFilter === item.id;
                   const isAlertTab =
+                    item.id === 'overdue_24h' ||
                     item.id === 'all_defaulters' ||
                     item.id === 'not_started' ||
                     item.id === 'stuck_pre' ||
@@ -1351,10 +1498,22 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                         <tr
                           key={r.email}
                           onClick={() => openUserModal(r.email, 'status')}
-                          className="hover:bg-slate-50 cursor-pointer transition-colors"
+                          className={`cursor-pointer transition-colors ${
+                            r.isOverdueDefaulter
+                              ? 'bg-rose-50/35 hover:bg-rose-50/70'
+                              : 'hover:bg-slate-50'
+                          }`}
                         >
-                          <td className="py-3.5 px-4 max-w-[240px]">
-                            <p className="font-semibold text-slate-900 truncate">{r.name}</p>
+                          <td className="py-3.5 px-4 max-w-[260px]">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <p className="font-semibold text-slate-900 truncate">{r.name}</p>
+                              {r.isOverdueDefaulter && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 shrink-0 whitespace-nowrap">
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                  <span>Defaulter</span>
+                                </span>
+                              )}
+                            </div>
                             <p className="text-xs text-slate-500 truncate">{r.email}</p>
                             <p className="text-[11px] text-slate-400 mt-0.5 truncate">
                               {windows.length > 0 ? windows.join(' · ') : 'No window access'} ·{' '}
@@ -1427,17 +1586,23 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                                   ? 'text-emerald-700'
                                   : r.assignedTotal === 0
                                     ? 'text-slate-400'
-                                    : r.isNotStarted || r.hasFailedQuiz
+                                    : r.isOverdueDefaulter || r.hasFailedQuiz
                                       ? 'text-rose-700'
                                       : 'text-amber-700'
                               }`}
                             >
                               {r.defaulterReason}
                             </p>
-                            {r.nextPendingTitle && (
-                              <p className="text-[11px] text-slate-500 truncate max-w-[200px] mt-0.5">
-                                Next (L{r.nextPendingLevel}): {r.nextPendingTitle}
+                            {r.firstOverdueTitle ? (
+                              <p className="text-[11px] text-rose-700 truncate max-w-[220px] mt-0.5">
+                                Overdue: {r.firstOverdueTitle}
                               </p>
+                            ) : (
+                              r.nextPendingTitle && (
+                                <p className="text-[11px] text-slate-500 truncate max-w-[200px] mt-0.5">
+                                  Next (L{r.nextPendingLevel}): {r.nextPendingTitle}
+                                </p>
+                              )
                             )}
                           </td>
 
@@ -1951,9 +2116,19 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 <p className="text-xs font-medium text-slate-500">
                   Individual Learner Report, Login Logs &amp; Learning Logs
                 </p>
-                <h2 className="text-lg font-bold text-slate-900 truncate mt-0.5">
-                  {selectedUserReport.name}
-                </h2>
+                <div className="flex items-center gap-2.5 flex-wrap mt-0.5">
+                  <h2 className="text-lg font-bold text-slate-900 truncate">
+                    {selectedUserReport.name}
+                  </h2>
+                  {selectedUserReport.isOverdueDefaulter && (
+                    <span className="inline-flex items-center gap-1 text-xs font-bold text-rose-700 whitespace-nowrap">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Defaulter ({selectedUserReport.overdueCount} Overdue &gt;24h)
+                      </span>
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {selectedUserReport.email} ·{' '}
                   <span className={stageTextClass(selectedUserReport.currentStage)}>
@@ -2111,6 +2286,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                                 <th className="py-2.5 px-4">Video Module</th>
                                 <th className="py-2.5 px-4">Audience</th>
                                 <th className="py-2.5 px-4">Status</th>
+                                <th className="py-2.5 px-4">24h Deadline</th>
                                 <th className="py-2.5 px-4 text-right">Views</th>
                                 <th className="py-2.5 px-4 text-right">Watch Time</th>
                                 <th className="py-2.5 px-4 text-right">Attempts</th>
@@ -2120,7 +2296,14 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                             </thead>
                             <tbody className="divide-y divide-slate-100 text-xs">
                               {stageItems.map((item) => (
-                                <tr key={item.video.id} className="hover:bg-slate-50">
+                                <tr
+                                  key={item.video.id}
+                                  className={
+                                    item.isOverdue
+                                      ? 'bg-rose-50/40 hover:bg-rose-50/70'
+                                      : 'hover:bg-slate-50'
+                                  }
+                                >
                                   <td className="py-2.5 px-4 font-mono font-semibold text-slate-600 tabular-nums">
                                     L{item.levelNumber}
                                   </td>
@@ -2136,6 +2319,25 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                                     )}`}
                                   >
                                     {videoStatusLabel(item.status)}
+                                  </td>
+                                  <td className="py-2.5 px-4 font-mono tabular-nums whitespace-nowrap">
+                                    {item.passed ? (
+                                      <span className="text-emerald-700">
+                                        {item.deadlineState === 'completed_late'
+                                          ? 'Done (Late)'
+                                          : 'On Time'}
+                                      </span>
+                                    ) : item.isOverdue ? (
+                                      <span className="text-rose-700 font-semibold">
+                                        {formatDeadlineDuration(item.overdueByMs)} late
+                                      </span>
+                                    ) : item.dueAtMs > 0 ? (
+                                      <span className="text-slate-600">
+                                        Due {formatDueTimestamp(item.dueAtMs)}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
                                   </td>
                                   <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                                     {item.viewCount}
@@ -2375,9 +2577,24 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                     </tr>
                   ) : (
                     selectedVideoLearnerRows.map(({ learner, detail }) => (
-                      <tr key={learner.email} className="hover:bg-slate-50">
+                      <tr
+                        key={learner.email}
+                        className={
+                          detail.isOverdue
+                            ? 'bg-rose-50/40 hover:bg-rose-50/70'
+                            : 'hover:bg-slate-50'
+                        }
+                      >
                         <td className="py-3 px-5">
-                          <p className="font-semibold text-slate-900">{learner.name}</p>
+                          <div className="flex items-center gap-1.5">
+                            <p className="font-semibold text-slate-900">{learner.name}</p>
+                            {learner.isOverdueDefaulter && (
+                              <span className="inline-flex items-center gap-0.5 text-[11px] font-bold text-rose-700 whitespace-nowrap">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>Defaulter</span>
+                              </span>
+                            )}
+                          </div>
                           <p className="text-slate-500">{learner.email}</p>
                         </td>
                         <td
@@ -2385,7 +2602,12 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                             detail.status,
                           )}`}
                         >
-                          {videoStatusLabel(detail.status)}
+                          <p>{videoStatusLabel(detail.status)}</p>
+                          {detail.isOverdue && (
+                            <p className="text-[11px] font-mono text-rose-600 tabular-nums">
+                              {formatDeadlineDuration(detail.overdueByMs)} past 24h limit
+                            </p>
+                          )}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums">
                           {detail.viewCount}

@@ -4,6 +4,7 @@ export type Segment = 'sales' | 'operations' | 'both' | 'custom' | 'custom_list'
 export type TrackSegment = 'sales' | 'operations' | 'custom';
 export type OnboardingStage = 'pre_onboarding' | 'post_onboarding';
 export type CompletionPopupTrigger = 'after_quiz_pass' | 'after_video_watch' | 'both';
+export type CertificateTrigger = 'none' | 'preliminary' | 'course_completion';
 
 export const BLUEPRINT_LIMITS = {
   TITLE_MAX: 200,
@@ -19,6 +20,7 @@ export const BLUEPRINT_LIMITS = {
   PDF_URL_MAX: 500,
   POPUP_TITLE_MAX: 160,
   POPUP_TEXT_MAX: 2000,
+  CERT_COURSE_TITLE_MAX: 160,
   QUESTION_MAX: 500,
   OPTION_MAX: 300,
   CONTRACT_PHONE_MAX: 40,
@@ -63,6 +65,8 @@ export interface TrainingVideo {
   completionPopupTitle: string;
   completionPopupText: string;
   completionPopupTrigger: CompletionPopupTrigger;
+  certificateTrigger: CertificateTrigger;
+  certificateCourseTitle: string;
   orderIndex: number;
   passingScore: number;
   questions: QuizQuestion[];

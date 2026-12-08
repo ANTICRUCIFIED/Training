@@ -86,6 +86,10 @@ service cloud.firestore {
       return trigger is string && trigger in ['after_quiz_pass', 'after_video_watch', 'both'];
     }
 
+    function isValidCertificateTrigger(trigger) {
+      return trigger is string && trigger in ['none', 'preliminary', 'course_completion'];
+    }
+
     function isValidHttpsUrl(url) {
       return url is string && url.size() >= 10 && url.size() <= 500 && url.matches('^https://.+');
     }
@@ -149,7 +153,7 @@ service cloud.firestore {
 
     function isValidTrainingVideo(data) {
       return data.keys().hasAll(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'certificateTrigger', 'certificateCourseTitle', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
         && data.description is string && data.description.size() <= 1000
         && data.driveUrl is string && data.driveUrl.size() >= 10 && data.driveUrl.size() <= 500
@@ -187,6 +191,8 @@ service cloud.firestore {
         && (!('completionPopupTitle' in data) || (data.completionPopupTitle is string && data.completionPopupTitle.size() <= 160))
         && (!('completionPopupText' in data) || (data.completionPopupText is string && data.completionPopupText.size() <= 2000))
         && (!('completionPopupTrigger' in data) || isValidPopupTrigger(data.completionPopupTrigger))
+        && (!('certificateTrigger' in data) || isValidCertificateTrigger(data.certificateTrigger))
+        && (!('certificateCourseTitle' in data) || (data.certificateCourseTitle is string && data.certificateCourseTitle.size() <= 160))
         && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 10000
         && data.passingScore is number && data.passingScore >= 1 && data.passingScore <= 100
         && data.questions is list && data.questions.size() <= 50
@@ -431,7 +437,7 @@ service cloud.firestore {
       allow update: if isAdmin()
         && isValidId(videoId)
         && isValidTrainingVideo(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'orderIndex', 'passingScore', 'questions', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'certificateTrigger', 'certificateCourseTitle', 'orderIndex', 'passingScore', 'questions', 'updatedAt'])
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
@@ -440,17 +446,20 @@ service cloud.firestore {
 
     // Learner Video Progress
     match /progress/{progressId} {
-      allow get: if isValidId(progressId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow get: if isValidId(progressId) && (
+        isAdmin()
+        || (isSignedIn() && (resource == null ? progressId.matches('^' + request.auth.uid + '_.+$') : existing().uid == request.auth.uid))
+      );
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
       allow create: if isSignedIn()
         && isValidId(progressId)
         && isValidProgress(incoming())
         && progressId == (request.auth.uid + '_' + incoming().videoId)
-        && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
-        && (isAdmin() || hasVideoAccess(get(/databases/$(database)/documents/videos/$(incoming().videoId)).data))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && incoming().lastAccessedAt == request.time;
+        && incoming().lastAccessedAt == request.time
+        && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
+        && (isAdmin() || hasVideoAccess(get(/databases/$(database)/documents/videos/$(incoming().videoId)).data));
       allow update: if isSignedIn()
         && isValidId(progressId)
         && isValidProgress(incoming())
@@ -487,9 +496,9 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(eventId)
         && isValidEngagementEvent(incoming())
+        && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/videos/$(incoming().videoId))
-        && (isAdmin() || hasVideoAccess(get(/databases/$(database)/documents/videos/$(incoming().videoId)).data))
-        && incoming().createdAt == request.time;
+        && (isAdmin() || hasVideoAccess(get(/databases/$(database)/documents/videos/$(incoming().videoId)).data));
       allow update: if false;
       allow delete: if isAdmin() && isValidId(eventId);
     }

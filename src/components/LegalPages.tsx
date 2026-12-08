@@ -71,15 +71,25 @@ export const PrivacyPolicyContent: React.FC = () => (
                 Display your name in the portal and in internal completion reports.
               </td>
             </tr>
+            <tr>
+              <td className="py-2.5 px-3 font-mono text-slate-900">drive.file</td>
+              <td className="py-2.5 px-3">
+                Specific training video files explicitly selected or added in the portal
+              </td>
+              <td className="py-2.5 px-3">
+                Allow administrators to grant Viewer access for selected training videos and stream
+                those portal videos smoothly without accessing unrelated Drive files.
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>
       <p className="text-sm text-slate-600 leading-relaxed">
-        <strong>No Sensitive or Restricted Google API Scopes:</strong> The RAC Forge Pvt. Ltd.
-        training portal does <strong>not</strong> request, access, read, or modify your Gmail
-        messages, personal Google Drive files, Google Calendar, Contacts, Photos, or any other
-        Google Workspace data. Embedded training videos are administrator-supplied links and do not
-        access a learner&apos;s personal Google Drive via OAuth.
+        <strong>No Restricted Google API Scopes:</strong> The RAC Forge Pvt. Ltd. training portal
+        uses only the non-restricted <code className="font-mono text-xs">drive.file</code>{' '}
+        per-file scope alongside basic sign-in scopes, and does <strong>not</strong> request,
+        access, read, or modify your Gmail messages, unrelated Google Drive files, Google
+        Calendar, Contacts, or Photos.
       </p>
     </section>
 

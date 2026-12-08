@@ -1,19 +1,27 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
+  Mail,
   Plus,
   Search,
+  Send,
+  Share2,
   Shield,
   Trash2,
   UserCheck,
   XCircle,
 } from 'lucide-react';
-import { BOOTSTRAP_ADMIN_EMAILS } from '../firebase';
+import { BOOTSTRAP_ADMIN_EMAILS, ensureDriveAccessToken } from '../firebase';
+import { collectVideosForTrack, shareDriveFileWithAudience } from '../services/driveFileService';
+import { DriveShareConfirmModal, type DriveShareModalTargetVideo } from './DriveShareConfirmModal';
 import {
   addAdminEmail,
   approveSalesAccessRequest,
   grantTeamAccessEmails,
+  isValidEmail,
+  normalizeEmail,
   rejectSalesAccessRequest,
   removeAdminEmail,
   revokeTeamAccessEmail,
@@ -23,13 +31,35 @@ import type {
   AdminUserRecord,
   TeamAccessRecord,
   TrackSegment,
+  TrainingVideo,
 } from '../types';
+import {
+  sendPortalInvitationEmail,
+  sendTraineeApprovalWelcomeEmail,
+} from '../services/mailNotificationService';
+import { formatDeadlineDuration } from '../utils/trainingDeadlines';
+
+export interface OverdueDefaulterSummary {
+  overdueCount: number;
+  maxOverdueByMs: number;
+}
+
+interface DriveShareQueueState {
+  title: string;
+  subtitle: string;
+  videos: DriveShareModalTargetVideo[];
+  emails: string[];
+  needsPickerNotice: boolean;
+  errorText: string | null;
+}
 
 interface TeamAccessWindowsProps {
+  videos: TrainingVideo[];
   teamAccessList: TeamAccessRecord[];
   adminsList: AdminUserRecord[];
   accessRequests: AccessRequestRecord[];
   adminUid: string;
+  overdueDefaultersByEmail?: Record<string, OverdueDefaulterSummary>;
 }
 
 interface AccessWindowPanelProps {
@@ -37,7 +67,10 @@ interface AccessWindowPanelProps {
   title: string;
   subtitle: string;
   members: TeamAccessRecord[];
+  trackVideos: TrainingVideo[];
   adminUid: string;
+  overdueDefaultersByEmail?: Record<string, OverdueDefaulterSummary>;
+  onRequestDriveShare: (queue: DriveShareQueueState) => void;
 }
 
 function formatDateTime(ts: AccessRequestRecord['createdAt']): string {
@@ -56,7 +89,10 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
   title,
   subtitle,
   members,
+  trackVideos,
   adminUid,
+  overdueDefaultersByEmail,
+  onRequestDriveShare,
 }) => {
   const [emailInput, setEmailInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -78,6 +114,11 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
   const teamLabel =
     team === 'operations' ? 'Operations' : team === 'sales' ? 'Sales' : 'Custom Audience';
 
+  const panelDefaulterCount = useMemo(() => {
+    if (!overdueDefaultersByEmail) return 0;
+    return members.filter((m) => Boolean(overdueDefaultersByEmail[normalizeEmail(m.email)])).length;
+  }, [members, overdueDefaultersByEmail]);
+
   const handleGrant = async (e: React.FormEvent) => {
     e.preventDefault();
     const rawList = emailInput
@@ -93,12 +134,45 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
     setSubmitting(true);
     setFeedback(null);
     try {
+      const existingMemberEmails = new Set(members.map((m) => normalizeEmail(m.email)));
       const { added, invalid } = await grantTeamAccessEmails(rawList, team, adminUid);
       setEmailInput('');
+
+      const newlyApprovedEmails = added.filter((email) => !existingMemberEmails.has(email));
+      let sentCount = 0;
+      let firstMailError = '';
+
+      if (newlyApprovedEmails.length > 0) {
+        const mailResults = await Promise.all(
+          newlyApprovedEmails.map((email) =>
+            sendTraineeApprovalWelcomeEmail({
+              toEmail: email,
+              team,
+            }),
+          ),
+        );
+        for (const res of mailResults) {
+          if (res.ok) {
+            sentCount += 1;
+          } else if (!firstMailError && res.error) {
+            firstMailError = res.error;
+          }
+        }
+      }
+
+      const mailSuffix =
+        newlyApprovedEmails.length === 0
+          ? ''
+          : sentCount === newlyApprovedEmails.length
+            ? ` Welcome email sent from admin@racforge.com to ${sentCount} trainee(s).`
+            : sentCount > 0
+              ? ` Welcome email sent to ${sentCount}/${newlyApprovedEmails.length} trainee(s) (${firstMailError}).`
+              : ` Welcome email pending: ${firstMailError}`;
+
       if (invalid.length > 0 && added.length > 0) {
         setFeedback({
           type: 'success',
-          text: `Granted access to ${added.length} email(s). Skipped invalid: ${invalid.join(', ')}`,
+          text: `Granted access to ${added.length} email(s).${mailSuffix} Skipped invalid: ${invalid.join(', ')}`,
         });
       } else if (invalid.length > 0) {
         setFeedback({
@@ -108,7 +182,22 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
       } else {
         setFeedback({
           type: 'success',
-          text: `Granted ${teamLabel} access to ${added.length} member(s).`,
+          text: `Granted ${teamLabel} access to ${added.length} member(s).${mailSuffix}`,
+        });
+      }
+
+      if (newlyApprovedEmails.length > 0 && trackVideos.length > 0) {
+        onRequestDriveShare({
+          title: `Share ${teamLabel} Videos on Google Drive`,
+          subtitle: `Grant Viewer access on ${trackVideos.length} ${teamLabel} video(s) to the newly added team member(s).`,
+          videos: trackVideos.map((v) => ({
+            id: v.id,
+            title: v.title,
+            driveFileId: v.driveFileId,
+          })),
+          emails: newlyApprovedEmails,
+          needsPickerNotice: false,
+          errorText: null,
         });
       }
     } catch (err) {
@@ -139,9 +228,42 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
           <h2 className="text-base font-semibold text-slate-900">{title}</h2>
           <p className="text-xs text-slate-500 mt-0.5">{subtitle}</p>
         </div>
-        <span className="font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-          {members.length} authorized
-        </span>
+        <div className="text-right shrink-0 flex flex-col items-end gap-1">
+          <span className="font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap block">
+            {members.length} authorized
+          </span>
+          {trackVideos.length > 0 && members.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                onRequestDriveShare({
+                  title: `Sync ${teamLabel} Google Drive Video Access`,
+                  subtitle: `Ensure all ${members.length} ${teamLabel} member(s) have Google Drive Viewer access to ${trackVideos.length} assigned video(s).`,
+                  videos: trackVideos.map((v) => ({
+                    id: v.id,
+                    title: v.title,
+                    driveFileId: v.driveFileId,
+                  })),
+                  emails: members.map((m) => normalizeEmail(m.email)).filter(Boolean),
+                  needsPickerNotice: false,
+                  errorText: null,
+                })
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#0D2C45] bg-teal-50 border border-teal-200 rounded hover:bg-teal-100 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Share2 className="w-3 h-3 text-[#1F6E82]" />
+              <span>Share Videos</span>
+            </button>
+          )}
+          {panelDefaulterCount > 0 && (
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-rose-700 tabular-nums whitespace-nowrap mt-0.5">
+              <AlertTriangle className="w-3 h-3 shrink-0" />
+              <span>
+                {panelDefaulterCount} defaulter{panelDefaulterCount === 1 ? '' : 's'}
+              </span>
+            </span>
+          )}
+        </div>
       </div>
 
       <form onSubmit={handleGrant} className="space-y-3 mb-5">
@@ -207,19 +329,41 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
             if (team !== 'sales' && member.salesAccess) otherWindows.push('Sales');
             if (team !== 'custom' && member.customAccess) otherWindows.push('Custom');
 
+            const defaulterInfo = overdueDefaultersByEmail?.[normalizeEmail(member.email)];
+
             return (
               <div
                 key={member.email}
-                className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50"
+                className={`px-3.5 py-2.5 flex items-center justify-between gap-3 ${
+                  defaulterInfo ? 'bg-rose-50/40 hover:bg-rose-50/70' : 'hover:bg-slate-50'
+                }`}
               >
                 <div className="min-w-0">
-                  <p className="text-sm text-slate-900 font-medium truncate">{member.email}</p>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <p className="text-sm text-slate-900 font-medium truncate">{member.email}</p>
+                    {defaulterInfo && (
+                      <span
+                        title={`${defaulterInfo.overdueCount} video(s) past 24-hour completion window`}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 shrink-0"
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Defaulter</span>
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500">
                     {member.displayName && member.displayName !== member.email
                       ? `${member.displayName} · `
                       : ''}
                     {teamLabel}
                     {otherWindows.length > 0 ? ` · Also in ${otherWindows.join(', ')}` : ''}
+                    {defaulterInfo && (
+                      <span className="text-rose-700 font-medium font-mono tabular-nums">
+                        {' '}
+                        · {defaulterInfo.overdueCount} overdue (&gt;24h ·{' '}
+                        {formatDeadlineDuration(defaulterInfo.maxOverdueByMs)} late)
+                      </span>
+                    )}
                   </p>
                 </div>
                 <button
@@ -240,10 +384,12 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
 };
 
 export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
+  videos,
   teamAccessList,
   adminsList,
   accessRequests,
   adminUid,
+  overdueDefaultersByEmail,
 }) => {
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [adminError, setAdminError] = useState<string | null>(null);
@@ -256,6 +402,22 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  // Portal email invitation state
+  const [inviteEmailsInput, setInviteEmailsInput] = useState('');
+  const [inviteNote, setInviteNote] = useState('');
+  const [sendingInvites, setSendingInvites] = useState(false);
+  const [inviteFeedback, setInviteFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  const [driveShareQueue, setDriveShareQueue] = useState<DriveShareQueueState | null>(null);
+  const [sharingDrive, setSharingDrive] = useState(false);
+
+  const operationsVideos = useMemo(() => collectVideosForTrack(videos, 'operations'), [videos]);
+  const salesVideos = useMemo(() => collectVideosForTrack(videos, 'sales'), [videos]);
+  const customVideos = useMemo(() => collectVideosForTrack(videos, 'custom'), [videos]);
 
   const pendingRequests = useMemo(
     () => accessRequests.filter((r) => r.status === 'pending'),
@@ -285,10 +447,32 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     setApprovalFeedback(null);
     try {
       await approveSalesAccessRequest(reqRecord, adminUid, 'Approved for Sales Team (BDM)');
+      const mailRes = await sendTraineeApprovalWelcomeEmail({
+        toEmail: reqRecord.email,
+        toName: reqRecord.displayName,
+        team: 'sales',
+      });
       setApprovalFeedback({
         type: 'success',
-        text: `Approved ${reqRecord.email} and granted Sales Team Window access.`,
+        text: mailRes.ok
+          ? `Approved ${reqRecord.email}, granted Sales Team Window access, and sent welcome email from admin@racforge.com.`
+          : `Approved ${reqRecord.email} and granted Sales Team Window access. (Welcome email pending: ${mailRes.error ?? 'Relay unavailable'})`,
       });
+
+      if (salesVideos.length > 0) {
+        setDriveShareQueue({
+          title: 'Share Sales Training Videos on Google Drive',
+          subtitle: `Grant Google Drive Viewer access on ${salesVideos.length} Sales training video(s) to ${reqRecord.email}.`,
+          videos: salesVideos.map((v) => ({
+            id: v.id,
+            title: v.title,
+            driveFileId: v.driveFileId,
+          })),
+          emails: [normalizeEmail(reqRecord.email)],
+          needsPickerNotice: false,
+          errorText: null,
+        });
+      }
     } catch (err) {
       setApprovalFeedback({
         type: 'error',
@@ -296,6 +480,77 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
       });
     } finally {
       setProcessingEmail(null);
+    }
+  };
+
+  const handleConfirmDriveQueueShare = async ({
+    makeLinkViewable,
+  }: {
+    makeLinkViewable: boolean;
+  }) => {
+    if (!driveShareQueue) return;
+    setSharingDrive(true);
+    setDriveShareQueue((prev) => (prev ? { ...prev, errorText: null } : null));
+    try {
+      const token = await ensureDriveAccessToken();
+      let sharedFiles = 0;
+      let needsPicker = false;
+      const errors: string[] = [];
+
+      for (const vid of driveShareQueue.videos) {
+        const res = await shareDriveFileWithAudience({
+          fileId: vid.driveFileId,
+          emails: driveShareQueue.emails,
+          makeLinkViewable,
+          accessToken: token,
+        });
+        if (res.needsPicker) {
+          needsPicker = true;
+        }
+        if (res.errors.length > 0) {
+          errors.push(`${vid.title}: ${res.errors[0]}`);
+        } else {
+          sharedFiles += 1;
+        }
+      }
+
+      if (needsPicker) {
+        setDriveShareQueue((prev) =>
+          prev
+            ? {
+                ...prev,
+                needsPickerNotice: true,
+                errorText:
+                  errors[0] ??
+                  'Select this video via "Pick from Google Drive" in Upload & Videos to enable per-file Drive sharing.',
+              }
+            : null,
+        );
+        return;
+      }
+
+      if (errors.length > 0 && sharedFiles === 0) {
+        setDriveShareQueue((prev) => (prev ? { ...prev, errorText: errors[0] } : null));
+        return;
+      }
+
+      setApprovalFeedback({
+        type: 'success',
+        text: `Updated Google Drive Viewer access across ${sharedFiles}/${driveShareQueue.videos.length} training video(s).`,
+      });
+      setDriveShareQueue(null);
+    } catch (err) {
+      setDriveShareQueue((prev) =>
+        prev
+          ? {
+              ...prev,
+              errorText:
+                err instanceof Error ? err.message : 'Unable to share Google Drive videos.',
+            }
+          : null,
+      );
+    } finally {
+      setSharingDrive(false);
     }
   };
 
@@ -332,6 +587,94 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     }
   };
 
+  const handleSendPortalInvites = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const tokens = inviteEmailsInput
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (tokens.length === 0) {
+      setInviteFeedback({
+        type: 'error',
+        text: 'Enter one or more email addresses to invite.',
+      });
+      return;
+    }
+
+    const validEmails: string[] = [];
+    const invalidEmails: string[] = [];
+    const seen = new Set<string>();
+    for (const token of tokens) {
+      const norm = normalizeEmail(token);
+      if (isValidEmail(norm)) {
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          validEmails.push(norm);
+        }
+      } else {
+        invalidEmails.push(token);
+      }
+    }
+
+    if (validEmails.length === 0) {
+      setInviteFeedback({
+        type: 'error',
+        text: `No valid email addresses found: ${invalidEmails.join(', ')}`,
+      });
+      return;
+    }
+
+    setSendingInvites(true);
+    setInviteFeedback(null);
+    try {
+      const results = await Promise.all(
+        validEmails.map((email) =>
+          sendPortalInvitationEmail({
+            toEmail: email,
+            customNote: inviteNote.trim(),
+          }),
+        ),
+      );
+      let sentCount = 0;
+      let firstError = '';
+      for (const res of results) {
+        if (res.ok) {
+          sentCount += 1;
+        } else if (!firstError && res.error) {
+          firstError = res.error;
+        }
+      }
+
+      if (sentCount > 0) {
+        setInviteEmailsInput('');
+        setInviteNote('');
+      }
+
+      const invalidSuffix =
+        invalidEmails.length > 0 ? ` Skipped invalid: ${invalidEmails.join(', ')}.` : '';
+
+      if (sentCount === validEmails.length) {
+        setInviteFeedback({
+          type: 'success',
+          text: `Sent branded RAC Forge Training Portal invitation from admin@racforge.com to ${sentCount} recipient(s).${invalidSuffix}`,
+        });
+      } else if (sentCount > 0) {
+        setInviteFeedback({
+          type: 'success',
+          text: `Sent invitation to ${sentCount}/${validEmails.length} recipient(s) (${firstError}).${invalidSuffix}`,
+        });
+      } else {
+        setInviteFeedback({
+          type: 'error',
+          text: `Could not send invitation email: ${firstError || 'Mail relay unavailable.'}`,
+        });
+      }
+    } finally {
+      setSendingInvites(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
       <div>
@@ -339,10 +682,89 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           Team Access Windows &amp; Sales BDM Approvals
         </h1>
         <p className="text-sm text-slate-500 mt-1">
-          Approve incoming Sales Team (BDM) signup requests or manage allowlisted emails directly
-          across Operations (admin-added only), Sales, and Custom Audience windows.
+          Invite new candidates via branded email, approve incoming Sales Team (BDM) signup
+          requests, or manage allowlisted emails directly across Operations, Sales, and Custom
+          Audience windows. Added members automatically unlock their assigned training videos.
         </p>
       </div>
+
+      {/* Invite Candidates via Branded Portal Invitation Email */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 mb-5 border-b border-slate-100">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <Mail className="w-4 h-4 text-[#1F6E82]" />
+              <span>Invite Learners to Training Portal</span>
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Drop one or more email addresses below to send an official RAC Forge Training Academy
+              invitation from <span className="font-mono text-slate-700">admin@racforge.com</span>{' '}
+              with the portal link (https://training.racforge.com) so they can sign up, submit their
+              details, and appear in your approval queue below.
+            </p>
+          </div>
+          <span className="font-mono text-xs text-slate-500 whitespace-nowrap shrink-0">
+            admin@racforge.com
+          </span>
+        </div>
+
+        <form onSubmit={(e) => void handleSendPortalInvites(e)} className="space-y-3.5">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7">
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Recipient Email Address(es) — single, comma, or newline separated *
+              </label>
+              <textarea
+                rows={2}
+                value={inviteEmailsInput}
+                onChange={(e) => setInviteEmailsInput(e.target.value)}
+                placeholder="e.g. candidate1@gmail.com, candidate2@gmail.com"
+                className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white transition-colors"
+              />
+            </div>
+
+            <div className="lg:col-span-5">
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Optional Note Included in Email
+              </label>
+              <textarea
+                rows={2}
+                maxLength={400}
+                value={inviteNote}
+                onChange={(e) => setInviteNote(e.target.value)}
+                placeholder="e.g. Welcome to RAC Forge — please sign up today to start Preliminary Training."
+                className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white transition-colors"
+              />
+            </div>
+          </div>
+
+          {inviteFeedback && (
+            <div
+              className={`p-3 rounded-lg text-xs border ${
+                inviteFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-800'
+              }`}
+            >
+              {inviteFeedback.text}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-slate-500">
+              Recipients receive a branded invitation directing them to sign up and request approval.
+            </span>
+            <button
+              type="submit"
+              disabled={sendingInvites}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{sendingInvites ? 'Sending Invitations...' : 'Send Portal Invitation'}</span>
+            </button>
+          </div>
+        </form>
+      </section>
 
       {/* Pending Sales BDM Signup Approval Queue */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -426,12 +848,29 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
               ) : (
                 visibleRequests.map((req) => {
                   const busy = processingEmail === req.email;
+                  const reqDefaulter =
+                    req.status === 'approved'
+                      ? overdueDefaultersByEmail?.[normalizeEmail(req.email)]
+                      : undefined;
                   return (
-                    <tr key={req.email} className="hover:bg-slate-50">
+                    <tr
+                      key={req.email}
+                      className={
+                        reqDefaulter ? 'bg-rose-50/35 hover:bg-rose-50/70' : 'hover:bg-slate-50'
+                      }
+                    >
                       <td className="py-3.5 px-5">
-                        <p className="font-semibold text-slate-900">
-                          {req.displayName || req.email}
-                        </p>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="font-semibold text-slate-900">
+                            {req.displayName || req.email}
+                          </p>
+                          {reqDefaulter && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>Defaulter</span>
+                            </span>
+                          )}
+                        </div>
                         <p className="text-xs text-slate-500">{req.email}</p>
                       </td>
                       <td className="py-3.5 px-4 text-xs font-medium text-[#1F6E82] whitespace-nowrap">
@@ -447,7 +886,14 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
                         {req.status === 'pending' ? (
                           <span className="font-semibold text-amber-700">Pending Approval</span>
                         ) : req.status === 'approved' ? (
-                          <span className="font-semibold text-emerald-700">Approved</span>
+                          <div>
+                            <span className="font-semibold text-emerald-700 block">Approved</span>
+                            {reqDefaulter && (
+                              <span className="text-[11px] font-mono text-rose-700 font-semibold tabular-nums">
+                                {reqDefaulter.overdueCount} overdue (&gt;24h)
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <span className="font-semibold text-rose-700">Declined</span>
                         )}
@@ -499,7 +945,10 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           title="Operations Team Window"
           subtitle="Admin-added only · Operations and shared Ops & Sales modules"
           members={operationsMembers}
+          trackVideos={operationsVideos}
           adminUid={adminUid}
+          overdueDefaultersByEmail={overdueDefaultersByEmail}
+          onRequestDriveShare={setDriveShareQueue}
         />
 
         <AccessWindowPanel
@@ -507,7 +956,10 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           title="Sales Team Window"
           subtitle="Approved BDMs & admin-added Sales members"
           members={salesMembers}
+          trackVideos={salesVideos}
           adminUid={adminUid}
+          overdueDefaultersByEmail={overdueDefaultersByEmail}
+          onRequestDriveShare={setDriveShareQueue}
         />
 
         <AccessWindowPanel
@@ -515,7 +967,10 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           title="Custom Audience Window"
           subtitle="Outside Sales/Ops — custom cohorts & invited learners"
           members={customMembers}
+          trackVideos={customVideos}
           adminUid={adminUid}
+          overdueDefaultersByEmail={overdueDefaultersByEmail}
+          onRequestDriveShare={setDriveShareQueue}
         />
       </div>
 
@@ -601,6 +1056,22 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
             ))}
         </div>
       </section>
+
+      <DriveShareConfirmModal
+        isOpen={Boolean(driveShareQueue)}
+        title={driveShareQueue?.title ?? 'Share Google Drive Access'}
+        subtitle={
+          driveShareQueue?.subtitle ??
+          'Grant Viewer access on assigned training videos to authorized learners.'
+        }
+        videos={driveShareQueue?.videos ?? []}
+        emails={driveShareQueue?.emails ?? []}
+        busy={sharingDrive}
+        needsPickerNotice={driveShareQueue?.needsPickerNotice ?? false}
+        errorText={driveShareQueue?.errorText ?? null}
+        onConfirm={(opts) => void handleConfirmDriveQueueShare(opts)}
+        onCancel={() => !sharingDrive && setDriveShareQueue(null)}
+      />
     </div>
   );
 };

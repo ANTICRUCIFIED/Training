@@ -9,6 +9,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -33,6 +34,7 @@ import {
   type BackupCollectionName,
   type BackupScope,
   type BackupSnapshotRecord,
+  type CertificateTrigger,
   type CompletionPopupTrigger,
   type ContractCountryType,
   type CrmAccessMode,
@@ -348,6 +350,12 @@ function mapVideoDoc(d: QueryDocumentSnapshot): TrainingVideo {
   const completionPopupTrigger: CompletionPopupTrigger =
     rawTrigger === 'after_video_watch' || rawTrigger === 'both' ? rawTrigger : 'after_quiz_pass';
 
+  const rawCertTrigger = String(data.certificateTrigger ?? 'none');
+  const certificateTrigger: CertificateTrigger =
+    rawCertTrigger === 'preliminary' || rawCertTrigger === 'course_completion'
+      ? rawCertTrigger
+      : 'none';
+
   return {
     id: d.id,
     title: String(data.title ?? ''),
@@ -363,6 +371,8 @@ function mapVideoDoc(d: QueryDocumentSnapshot): TrainingVideo {
     completionPopupTitle: String(data.completionPopupTitle ?? ''),
     completionPopupText: String(data.completionPopupText ?? ''),
     completionPopupTrigger,
+    certificateTrigger,
+    certificateCourseTitle: String(data.certificateCourseTitle ?? ''),
     orderIndex: rawOrder,
     passingScore: Number(data.passingScore ?? 70),
     questions: Array.isArray(data.questions) ? (data.questions as QuizQuestion[]) : [],
@@ -1229,6 +1239,8 @@ export interface SaveVideoInput {
   completionPopupTitle: string;
   completionPopupText: string;
   completionPopupTrigger: CompletionPopupTrigger;
+  certificateTrigger?: CertificateTrigger;
+  certificateCourseTitle?: string;
   passingScore: number;
   questions: QuizQuestion[];
 }
@@ -1414,6 +1426,13 @@ export async function createTrainingVideo(
   const safePopupText = input.completionPopupText
     .trim()
     .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX);
+  const safeCertTrigger: CertificateTrigger =
+    input.certificateTrigger === 'preliminary' || input.certificateTrigger === 'course_completion'
+      ? input.certificateTrigger
+      : 'none';
+  const safeCertCourseTitle = (input.certificateCourseTitle ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CERT_COURSE_TITLE_MAX);
   const safePassingScore = Math.max(1, Math.min(100, Math.trunc(input.passingScore)));
   const safeQuestions = sanitizeQuestions(input.questions);
 
@@ -1432,6 +1451,8 @@ export async function createTrainingVideo(
       completionPopupTitle: safePopupTitle,
       completionPopupText: safePopupText,
       completionPopupTrigger: input.completionPopupTrigger,
+      certificateTrigger: safeCertTrigger,
+      certificateCourseTitle: safeCertCourseTitle,
       orderIndex: fallbackOrderIndex,
       passingScore: safePassingScore,
       questions: safeQuestions,
@@ -1460,6 +1481,8 @@ export async function createTrainingVideo(
         completionPopupTitle: safePopupTitle,
         completionPopupText: safePopupText,
         completionPopupTrigger: input.completionPopupTrigger,
+        certificateTrigger: safeCertTrigger,
+        certificateCourseTitle: safeCertCourseTitle,
         orderIndex: fallbackOrderIndex,
         passingScore: safePassingScore,
         questions: safeQuestions,
@@ -1496,6 +1519,13 @@ export async function updateTrainingVideo(
   const safePopupText = input.completionPopupText
     .trim()
     .slice(0, BLUEPRINT_LIMITS.POPUP_TEXT_MAX);
+  const safeCertTrigger: CertificateTrigger =
+    input.certificateTrigger === 'preliminary' || input.certificateTrigger === 'course_completion'
+      ? input.certificateTrigger
+      : 'none';
+  const safeCertCourseTitle = (input.certificateCourseTitle ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CERT_COURSE_TITLE_MAX);
   const safePassingScore = Math.max(1, Math.min(100, Math.trunc(input.passingScore)));
   const safeQuestions = sanitizeQuestions(input.questions);
 
@@ -1514,6 +1544,8 @@ export async function updateTrainingVideo(
       completionPopupTitle: safePopupTitle,
       completionPopupText: safePopupText,
       completionPopupTrigger: input.completionPopupTrigger,
+      certificateTrigger: safeCertTrigger,
+      certificateCourseTitle: safeCertCourseTitle,
       orderIndex: fallbackOrderIndex,
       passingScore: safePassingScore,
       questions: safeQuestions,
@@ -1540,6 +1572,8 @@ export async function updateTrainingVideo(
         completionPopupTitle: safePopupTitle,
         completionPopupText: safePopupText,
         completionPopupTrigger: input.completionPopupTrigger,
+        certificateTrigger: safeCertTrigger,
+        certificateCourseTitle: safeCertCourseTitle,
         orderIndex: fallbackOrderIndex,
         passingScore: safePassingScore,
         questions: safeQuestions,
@@ -1580,43 +1614,59 @@ export async function deleteTrainingVideo(videoId: string): Promise<void> {
   }
 }
 
+const VALID_SEGMENTS = new Set<Segment>(['sales', 'operations', 'both', 'custom', 'custom_list']);
+
+function sanitizeSegment(segment: Segment | string | undefined): Segment {
+  if (segment && VALID_SEGMENTS.has(segment as Segment)) {
+    return segment as Segment;
+  }
+  return 'operations';
+}
+
 export async function recordVideoOpen(user: User, video: TrainingVideo): Promise<void> {
-  if (!user.email) return;
+  if (!user.email || !video.id) return;
   const progressId = `${user.uid}_${video.id}`;
   const progressPath = `progress/${progressId}`;
   const progressRef = doc(db, 'progress', progressId);
   const email = normalizeEmail(user.email);
   const userName = (user.displayName ?? email).trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+  const safeSegment = sanitizeSegment(video.segment);
 
   try {
-    const snap = await getDoc(progressRef);
-    if (snap.exists()) {
-      const existing = snap.data() as UserVideoProgress;
-      await updateDoc(progressRef, {
-        userName,
-        segment: video.segment,
-        viewCount: (existing.viewCount ?? 0) + 1,
-        lastAccessedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(progressRef, {
-        uid: user.uid,
-        userEmail: email,
-        userName,
-        videoId: video.id,
-        segment: video.segment,
-        viewCount: 1,
-        watchSeconds: 0,
-        attempts: 0,
-        bestScore: 0,
-        lastScore: 0,
-        passed: false,
-        lastAccessedAt: serverTimestamp(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(progressRef);
+      if (snap.exists()) {
+        const existing = snap.data() as Partial<UserVideoProgress>;
+        const nextViewCount = Math.min(
+          100000,
+          Math.max(0, Math.trunc(Number(existing.viewCount) || 0)) + 1,
+        );
+        tx.update(progressRef, {
+          userName,
+          segment: safeSegment,
+          viewCount: nextViewCount,
+          lastAccessedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(progressRef, {
+          uid: user.uid,
+          userEmail: email,
+          userName,
+          videoId: video.id,
+          segment: safeSegment,
+          viewCount: 1,
+          watchSeconds: 0,
+          attempts: 0,
+          bestScore: 0,
+          lastScore: 0,
+          passed: false,
+          lastAccessedAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, progressPath);
   }
@@ -1628,8 +1678,8 @@ export async function recordVideoOpen(user: User, video: TrainingVideo): Promise
       uid: user.uid,
       userEmail: email,
       videoId: video.id,
-      videoTitle: video.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
-      segment: video.segment,
+      videoTitle: (video.title.trim() || video.id).slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+      segment: safeSegment,
       eventType: 'video_open',
       score: 0,
       watchSecondsDelta: 0,
@@ -1645,26 +1695,33 @@ export async function recordWatchHeartbeat(
   video: TrainingVideo,
   deltaSeconds: number,
 ): Promise<void> {
-  if (!user.email || deltaSeconds <= 0) return;
+  if (!user.email || !video.id || deltaSeconds <= 0) return;
   const boundedDelta = Math.min(3600, Math.max(1, Math.trunc(deltaSeconds)));
   const progressId = `${user.uid}_${video.id}`;
   const progressPath = `progress/${progressId}`;
   const progressRef = doc(db, 'progress', progressId);
   const email = normalizeEmail(user.email);
   const userName = (user.displayName ?? email).trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+  const safeSegment = sanitizeSegment(video.segment);
 
   try {
-    const snap = await getDoc(progressRef);
-    if (snap.exists()) {
-      const existing = snap.data() as UserVideoProgress;
-      await updateDoc(progressRef, {
-        userName,
-        segment: video.segment,
-        watchSeconds: (existing.watchSeconds ?? 0) + boundedDelta,
-        lastAccessedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(progressRef);
+      if (snap.exists()) {
+        const existing = snap.data() as Partial<UserVideoProgress>;
+        const nextWatchSeconds = Math.min(
+          10000000,
+          Math.max(0, Math.trunc(Number(existing.watchSeconds) || 0)) + boundedDelta,
+        );
+        tx.update(progressRef, {
+          userName,
+          segment: safeSegment,
+          watchSeconds: nextWatchSeconds,
+          lastAccessedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, progressPath);
   }
@@ -1675,8 +1732,8 @@ export async function recordWatchHeartbeat(
       uid: user.uid,
       userEmail: email,
       videoId: video.id,
-      videoTitle: video.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
-      segment: video.segment,
+      videoTitle: (video.title.trim() || video.id).slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+      segment: safeSegment,
       eventType: 'watch_heartbeat',
       score: 0,
       watchSecondsDelta: boundedDelta,
@@ -1721,44 +1778,52 @@ export async function submitQuestionnaireAttempt(
   const progressRef = doc(db, 'progress', progressId);
   const email = normalizeEmail(user.email);
   const userName = (user.displayName ?? email).trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+  const safeSegment = sanitizeSegment(video.segment);
 
   try {
-    const snap = await getDoc(progressRef);
-    if (snap.exists()) {
-      const existing = snap.data() as UserVideoProgress;
-      const updatePayload: Record<string, unknown> = {
-        userName,
-        segment: video.segment,
-        attempts: (existing.attempts ?? 0) + 1,
-        lastScore: score,
-        bestScore: Math.max(existing.bestScore ?? 0, score),
-        passed: Boolean(existing.passed) || passedNow,
-        lastAccessedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (!existing.passed && passedNow) {
-        updatePayload.completedAt = serverTimestamp();
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(progressRef);
+      if (snap.exists()) {
+        const existing = snap.data() as Partial<UserVideoProgress>;
+        const nextAttempts = Math.min(
+          10000,
+          Math.max(0, Math.trunc(Number(existing.attempts) || 0)) + 1,
+        );
+        const existingBest = Math.min(100, Math.max(0, Math.trunc(Number(existing.bestScore) || 0)));
+        const updatePayload: Record<string, unknown> = {
+          userName,
+          segment: safeSegment,
+          attempts: nextAttempts,
+          lastScore: score,
+          bestScore: Math.max(existingBest, score),
+          passed: Boolean(existing.passed) || passedNow,
+          lastAccessedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (!existing.passed && passedNow) {
+          updatePayload.completedAt = serverTimestamp();
+        }
+        tx.update(progressRef, updatePayload);
+      } else {
+        tx.set(progressRef, {
+          uid: user.uid,
+          userEmail: email,
+          userName,
+          videoId: video.id,
+          segment: safeSegment,
+          viewCount: 1,
+          watchSeconds: 0,
+          attempts: 1,
+          bestScore: score,
+          lastScore: score,
+          passed: passedNow,
+          completedAt: passedNow ? serverTimestamp() : null,
+          lastAccessedAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       }
-      await updateDoc(progressRef, updatePayload);
-    } else {
-      await setDoc(progressRef, {
-        uid: user.uid,
-        userEmail: email,
-        userName,
-        videoId: video.id,
-        segment: video.segment,
-        viewCount: 1,
-        watchSeconds: 0,
-        attempts: 1,
-        bestScore: score,
-        lastScore: score,
-        passed: passedNow,
-        completedAt: passedNow ? serverTimestamp() : null,
-        lastAccessedAt: serverTimestamp(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, progressPath);
   }
@@ -1769,8 +1834,8 @@ export async function submitQuestionnaireAttempt(
       uid: user.uid,
       userEmail: email,
       videoId: video.id,
-      videoTitle: video.title.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
-      segment: video.segment,
+      videoTitle: (video.title.trim() || video.id).slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
+      segment: safeSegment,
       eventType: passedNow ? 'quiz_pass' : 'quiz_submit',
       score,
       watchSecondsDelta: 0,
@@ -2837,6 +2902,12 @@ export async function restoreVideoFromBackup(
     ? (parsed.questions as QuizQuestion[])
     : [];
 
+  const rawCertTrigger = String(parsed.certificateTrigger ?? 'none');
+  const certificateTrigger: CertificateTrigger =
+    rawCertTrigger === 'preliminary' || rawCertTrigger === 'course_completion'
+      ? rawCertTrigger
+      : 'none';
+
   return createTrainingVideo(
     {
       title: `${title} (Restored)`.slice(0, BLUEPRINT_LIMITS.TITLE_MAX),
@@ -2851,6 +2922,8 @@ export async function restoreVideoFromBackup(
       completionPopupTitle: String(parsed.completionPopupTitle ?? ''),
       completionPopupText: String(parsed.completionPopupText ?? ''),
       completionPopupTrigger,
+      certificateTrigger,
+      certificateCourseTitle: String(parsed.certificateCourseTitle ?? ''),
       passingScore: Number(parsed.passingScore ?? 70) || 70,
       questions: rawQuestions,
     },

@@ -243,6 +243,17 @@
           "enum": ["after_quiz_pass", "after_video_watch", "both"],
           "description": "When to show the optional popup message and PDF downloads."
         },
+        "certificateTrigger": {
+          "type": "string",
+          "enum": ["none", "preliminary", "course_completion"],
+          "description": "Optional certificate issued automatically when a learner completes and passes this video."
+        },
+        "certificateCourseTitle": {
+          "type": "string",
+          "description": "Optional custom course title printed on the Course Completion certificate.",
+          "minLength": 0,
+          "maxLength": 160
+        },
         "orderIndex": {
           "type": "number",
           "description": "Default/fallback sequential module position used for sorting."
@@ -345,6 +356,11 @@
         "passed": {
           "type": "boolean",
           "description": "Whether the learner has passed the questionnaire to unlock the next video."
+        },
+        "completedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when the learner first passed this module."
         },
         "lastAccessedAt": {
           "type": "string",
