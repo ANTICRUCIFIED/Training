@@ -19,6 +19,11 @@ import {
 } from 'lucide-react';
 import { submitSalesContract } from '../services/firestoreService';
 import {
+  pushCrmPortalSyncEvent,
+  sendAdminAlertEmail,
+  sendLearnerLifecycleEmail,
+} from '../services/mailNotificationService';
+import {
   BLUEPRINT_LIMITS,
   type ContractCountryType,
   type SalesContractRecord,
@@ -89,7 +94,9 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
   );
   const [countryName, setCountryName] = useState(profileIsIndia ? 'India' : profileCountry);
   const [address, setAddress] = useState(userProfile?.address || '');
-  const [paymentMethod, setPaymentMethod] = useState('PayPal');
+  const [paymentMethod, setPaymentMethod] = useState(
+    userProfile?.preferredPaymentMethod || 'PayPal',
+  );
   const [gbpBusinessName, setGbpBusinessName] = useState('');
   const [profilePhotoDataUrl, setProfilePhotoDataUrl] = useState('');
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
@@ -143,7 +150,11 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     } else if (userProfile?.address) {
       setAddress(userProfile.address);
     }
-    if (contract.paymentMethod) setPaymentMethod(contract.paymentMethod);
+    if (contract.paymentMethod) {
+      setPaymentMethod(contract.paymentMethod);
+    } else if (userProfile?.preferredPaymentMethod) {
+      setPaymentMethod(userProfile.preferredPaymentMethod);
+    }
     if (contract.gbpBusinessName) setGbpBusinessName(contract.gbpBusinessName);
     if (contract.profilePhotoDataUrl) setProfilePhotoDataUrl(contract.profilePhotoDataUrl);
     if (contract.acceptedClauses.length > 0) setAcceptedClauses(contract.acceptedClauses);
@@ -295,11 +306,14 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     setSubmitting(true);
     try {
       const validActiveIds = activeClauses.map((c) => c.id);
+      const resolvedCountryName = countryType === 'india' ? 'India' : countryName.trim();
+      const resolvedRefNo = contract?.contractRefNo || 'Pending Reference';
+
       await submitSalesContract(user, {
         fullName: fullName.trim(),
         phone: phone.trim(),
         countryType,
-        countryName: countryType === 'india' ? 'India' : countryName.trim(),
+        countryName: resolvedCountryName,
         address: address.trim(),
         nationalIdNumber: nationalIdNumber.trim(),
         paymentMethod: paymentMethod.trim(),
@@ -308,6 +322,32 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
         acceptedClauses: validActiveIds,
         signatureDataUrl,
       });
+
+      void sendLearnerLifecycleEmail({
+        eventType: 'sales_contract_submitted',
+        learnerName: fullName.trim(),
+        contractRefNo: resolvedRefNo,
+        countryName: resolvedCountryName,
+      });
+      void sendAdminAlertEmail({
+        eventType: 'sales_contract_submitted',
+        learnerName: fullName.trim(),
+        contractRefNo: resolvedRefNo,
+        countryName: resolvedCountryName,
+      });
+      void pushCrmPortalSyncEvent({
+        eventType: 'sales_contract_updated',
+        email: (user.email ?? '').trim().toLowerCase(),
+        fullName: fullName.trim(),
+        phone: phone.trim(),
+        country: resolvedCountryName,
+        address: address.trim(),
+        nationalIdNumber: nationalIdNumber.trim(),
+        preferredPaymentMethod: paymentMethod.trim(),
+        contractStatus: 'submitted',
+        contractRefNo: contract?.contractRefNo ?? '',
+      });
+
       setSuccessMsg(
         'Your Sales Contractor Agreement has been signed and submitted for administrator approval. After-Onboarding training videos are now unlocked.',
       );

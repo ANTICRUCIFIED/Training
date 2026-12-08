@@ -200,29 +200,63 @@ export async function compressImageFileToDataUrl(
 }
 
 export function buildCrmIntegrationPrompt(): string {
-  return `Add a Sales Team Contract Approval login gate to this CRM app using a secondary read-only Firebase Firestore connection to the RAC Forge Training Portal.
+  return `Integrate this RAC Forge CRM portal with the separate RAC Forge Training Portal (Firebase Project: "${firebaseConfig.projectId}").
 
+BOTH PORTALS ARE ON SEPARATE FIREBASE PROJECTS — IMPLEMENT BOTH SYNC LAYERS:
+
+====================================================================
+PART 1: CROSS-PROJECT LOGIN GATE (ZERO-PII FIRESTORE CHECK)
+====================================================================
 RULES:
-- Admins (sankhyayan@gmail.com, racforge@gmail.com) and Operations Team users are EXEMPT and can log in normally without a Sales Contract.
-- Sales Team users may ONLY enter the CRM if their Sales Contract has been approved by an administrator in the RAC Forge Training Portal.
+- Bootstrap Admins (sankhyayan@gmail.com, racforge@gmail.com) and Operations Team users are EXEMPT and log into CRM normally.
+- Sales BDM contractors may ONLY enter the CRM if their Sales Contractor Agreement has been approved in the Training Portal.
 
 HOW TO IMPLEMENT:
-1. Create a helper file (e.g., src/services/contractGate.ts) that initializes a secondary named Firebase app ("racforge-training-gate") using these exact Training Portal Firebase config values:
+1. Create src/services/trainingGate.ts initializing a secondary read-only Firebase app ("racforge-training-gate"):
    - projectId: "${firebaseConfig.projectId}"
-   - apiKey: "${firebaseConfig.apiKey}"
+   - apiKey: import.meta.env.VITE_TRAINING_GATE_API_KEY (add VITE_TRAINING_GATE_API_KEY to .env.example and set it in Settings > Secrets using the Training Portal's Firebase Web API key from firebase-applet-config.json)
    - authDomain: "${firebaseConfig.authDomain}"
    - appId: "${firebaseConfig.appId}"
    - firestoreDatabaseId: "${firebaseConfig.firestoreDatabaseId}"
 
-2. Connect to its Firestore instance:
+2. Connect Firestore explicitly:
    const trainingApp = initializeApp(trainingGateConfig, 'racforge-training-gate');
    const trainingDb = getFirestore(trainingApp, '${firebaseConfig.firestoreDatabaseId}');
 
-3. Right after a user signs into this CRM with Google Auth:
-   - Normalize their email: const email = user.email.trim().toLowerCase();
-   - If the user is a CRM Admin or Operations Team member (by CRM role or bootstrap admins ['sankhyayan@gmail.com', 'racforge@gmail.com']), allow access immediately.
-   - Otherwise, compute the 64-char lowercase SHA-256 hex digest of \`email\` using Web Crypto API (\`crypto.subtle.digest('SHA-256', new TextEncoder().encode(email))\`).
-   - Read single document: \`getDoc(doc(trainingDb, 'crmContractChecks', emailHash))\`.
-   - Allow CRM login ONLY if \`snap.exists() && snap.data().approved === true\` (this covers both \`sales_approved\` contracts and \`operations_exempt\` / \`admin_exempt\` accounts synced from the Training Portal).
-   - If not approved, block access to CRM screens and display a clear message: "Your RAC Forge Sales Contractor Agreement must be signed and approved by an administrator before accessing the CRM." with a button linking to https://training.racforge.com and a "Re-check Approval" button + "Sign Out" button.`;
+3. After Google Sign-In in CRM:
+   - Normalize email = user.email.trim().toLowerCase().
+   - If Admin or Operations Team in CRM, allow immediately.
+   - If import.meta.env.VITE_TRAINING_GATE_API_KEY is missing, show a clear configuration error rather than silently bypassing.
+   - Otherwise compute SHA-256 hex digest of email via Web Crypto API and read:
+     getDoc(doc(trainingDb, 'crmContractChecks', emailHash))
+   - Allow login ONLY if snap.exists() && snap.data().approved === true.
+   - If blocked, show: "Your RAC Forge Sales Contractor Agreement must be signed and approved before accessing CRM." with link to https://training.racforge.com, "Re-check Approval", and "Sign Out".
+
+====================================================================
+PART 2: FULL LEARNER, CONTRACT & CERTIFICATE SYNC WEBHOOK
+====================================================================
+Add a server-side POST /api/training/webhook endpoint in CRM server.ts:
+1. Verify header "X-Racforge-Sync-Secret" against process.env.RACFORGE_SYNC_SECRET using crypto.timingSafeEqual (add RACFORGE_SYNC_SECRET= to .env.example).
+2. Accept JSON payloads with:
+   {
+     "eventType": "first_login_profile_completed" | "team_access_updated" | "certificate_issued" | "sales_contract_updated" | "full_sync",
+     "email": string,
+     "fullName"?: string,
+     "phone"?: string,
+     "country"?: string,
+     "address"?: string,
+     "nationalIdNumber"?: string,
+     "preferredPaymentMethod"?: string,
+     "operationsAccess"?: boolean,
+     "salesAccess"?: boolean,
+     "customAccess"?: boolean,
+     "contractStatus"?: "invited" | "submitted" | "approved" | "changes_requested",
+     "contractRefNo"?: string,
+     "certificateType"?: "preliminary" | "course_completion",
+     "certificateId"?: string,
+     "roleTitle"?: string,
+     "issueDate"?: string,
+     "syncedAt": string
+   }
+3. Upsert into CRM's Firestore collection "trainedPersonnel/{email}" (and link to CRM user directory / BDM team profile UI) so CRM automatically displays each BDM/Operations member's verified legal name, phone, country, National ID, address, payout method, earned certificate IDs, and contract status without re-typing anything.`;
 }

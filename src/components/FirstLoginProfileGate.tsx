@@ -10,8 +10,14 @@ import {
   MapPin,
   Phone,
   UserCheck,
+  Wallet,
 } from 'lucide-react';
 import { saveOnboardingProfile } from '../services/firestoreService';
+import {
+  pushCrmPortalSyncEvent,
+  sendAdminAlertEmail,
+  sendLearnerLifecycleEmail,
+} from '../services/mailNotificationService';
 import { BLUEPRINT_LIMITS, type UserProfileRecord } from '../types';
 import { BrandMark } from './BrandMark';
 
@@ -70,6 +76,9 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
   const [nationalIdNumber, setNationalIdNumber] = useState(
     existingProfile?.nationalIdNumber || '',
   );
+  const [preferredPaymentMethod, setPreferredPaymentMethod] = useState(
+    existingProfile?.preferredPaymentMethod || 'PayPal',
+  );
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -106,6 +115,10 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
       setErrorMsg('A verified Google email address is required.');
       return;
     }
+    if (preferredPaymentMethod.trim().length < 2) {
+      setErrorMsg('Please enter your preferred payout method or PayPal ID.');
+      return;
+    }
 
     setSaving(true);
     try {
@@ -116,7 +129,40 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
         address: address.trim(),
         nationalIdNumber: nationalIdNumber.trim(),
         contactEmail: verifiedGoogleEmail,
+        preferredPaymentMethod: preferredPaymentMethod.trim(),
       });
+
+      void sendLearnerLifecycleEmail({
+        eventType: 'first_login_profile_completed',
+        learnerName: updated.legalName,
+        phone: updated.phone,
+        country: updated.country,
+        nationalIdNumber: updated.nationalIdNumber,
+        address: updated.address,
+        preferredPaymentMethod: updated.preferredPaymentMethod,
+        dedupeKey: `profile_done_${user.uid}`,
+      });
+      void sendAdminAlertEmail({
+        eventType: 'first_login_profile_completed',
+        learnerName: updated.legalName,
+        phone: updated.phone,
+        country: updated.country,
+        nationalIdNumber: updated.nationalIdNumber,
+        address: updated.address,
+        preferredPaymentMethod: updated.preferredPaymentMethod,
+        dedupeKey: `admin_profile_done_${user.uid}`,
+      });
+      void pushCrmPortalSyncEvent({
+        eventType: 'first_login_profile_completed',
+        email: updated.email,
+        fullName: updated.legalName,
+        phone: updated.phone,
+        country: updated.country,
+        address: updated.address,
+        nationalIdNumber: updated.nationalIdNumber,
+        preferredPaymentMethod: updated.preferredPaymentMethod,
+      });
+
       onCompleted(updated);
     } catch (err) {
       setErrorMsg(
@@ -277,21 +323,41 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  National ID Number (Aadhaar / PAN / Passport / Gov ID No.) *
-                </label>
-                <div className="relative">
-                  <CreditCard className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    required
-                    maxLength={BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX}
-                    value={nationalIdNumber}
-                    onChange={(e) => setNationalIdNumber(e.target.value)}
-                    placeholder="e.g., Passport / PAN / Aadhaar / National ID Number"
-                    className="w-full pl-9 pr-3.5 py-2.5 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
-                  />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    National ID Number (Aadhaar / PAN / Passport / Gov ID No.) *
+                  </label>
+                  <div className="relative">
+                    <CreditCard className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      required
+                      maxLength={BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX}
+                      value={nationalIdNumber}
+                      onChange={(e) => setNationalIdNumber(e.target.value)}
+                      placeholder="e.g., Passport / PAN / Aadhaar / National ID"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Preferred Payout Method / PayPal ID *
+                  </label>
+                  <div className="relative">
+                    <Wallet className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      required
+                      maxLength={BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX}
+                      value={preferredPaymentMethod}
+                      onChange={(e) => setPreferredPaymentMethod(e.target.value)}
+                      placeholder="PayPal (preferred) or PayPal email / UPI"
+                      className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
+                    />
+                  </div>
                 </div>
               </div>
 

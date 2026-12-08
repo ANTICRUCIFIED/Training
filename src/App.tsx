@@ -62,7 +62,10 @@ import {
   syncSignedInUserProfile,
   updateMySalesAccessRequest,
 } from './services/firestoreService';
-import { sendLearnerLifecycleEmail } from './services/mailNotificationService';
+import {
+  sendAdminAlertEmail,
+  sendLearnerLifecycleEmail,
+} from './services/mailNotificationService';
 import type {
   AccessRequestRecord,
   AdminUserRecord,
@@ -256,6 +259,12 @@ function TrainingWorkspace() {
                 eventType: 'signup_request_received',
                 learnerName: reqRecord.displayName || currentUser.displayName || '',
                 dedupeKey: `signup_received_${currentUser.uid}`,
+              });
+              void sendAdminAlertEmail({
+                eventType: 'signup_request_submitted',
+                learnerName: reqRecord.displayName || currentUser.displayName || '',
+                note: reqRecord.note || '',
+                dedupeKey: `admin_signup_${currentUser.uid}`,
               });
             }
           } catch (reqErr) {
@@ -848,6 +857,12 @@ function TrainingWorkspace() {
             learnerName: applicantName || user.displayName || '',
             dedupeKey: `signup_received_${user.uid}`,
           });
+          void sendAdminAlertEmail({
+            eventType: 'signup_request_submitted',
+            learnerName: applicantName || user.displayName || '',
+            note: applicantNote || '',
+            dedupeKey: `admin_signup_${user.uid}`,
+          });
         }
       } else {
         await updateMySalesAccessRequest(user, applicantName, applicantNote, resubmit);
@@ -855,6 +870,11 @@ function TrainingWorkspace() {
           void sendLearnerLifecycleEmail({
             eventType: 'signup_request_received',
             learnerName: applicantName || user.displayName || '',
+          });
+          void sendAdminAlertEmail({
+            eventType: 'signup_request_submitted',
+            learnerName: applicantName || user.displayName || '',
+            note: applicantNote || 'Applicant updated and resubmitted request.',
           });
         }
       }

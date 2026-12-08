@@ -7,15 +7,16 @@ import {
   Plus,
   Search,
   Send,
-  Share2,
   Shield,
   Trash2,
   UserCheck,
   XCircle,
 } from 'lucide-react';
-import { BOOTSTRAP_ADMIN_EMAILS, ensureDriveAccessToken } from '../firebase';
-import { collectVideosForTrack, shareDriveFileWithAudience } from '../services/driveFileService';
-import { DriveShareConfirmModal, type DriveShareModalTargetVideo } from './DriveShareConfirmModal';
+import { BOOTSTRAP_ADMIN_EMAILS, getCachedDriveAccessToken } from '../firebase';
+import {
+  autoShareDriveTrackSilently,
+  collectVideosForTrack,
+} from '../services/driveFileService';
 import {
   addAdminEmail,
   approveSalesAccessRequest,
@@ -34,6 +35,9 @@ import type {
   TrainingVideo,
 } from '../types';
 import {
+  pushCrmPortalSyncEvent,
+  sendAccessRequestDeclinedEmail,
+  sendAccessRevokedEmail,
   sendPortalInvitationEmail,
   sendTraineeApprovalWelcomeEmail,
 } from '../services/mailNotificationService';
@@ -42,15 +46,6 @@ import { formatDeadlineDuration } from '../utils/trainingDeadlines';
 export interface OverdueDefaulterSummary {
   overdueCount: number;
   maxOverdueByMs: number;
-}
-
-interface DriveShareQueueState {
-  title: string;
-  subtitle: string;
-  videos: DriveShareModalTargetVideo[];
-  emails: string[];
-  needsPickerNotice: boolean;
-  errorText: string | null;
 }
 
 interface TeamAccessWindowsProps {
@@ -70,7 +65,6 @@ interface AccessWindowPanelProps {
   trackVideos: TrainingVideo[];
   adminUid: string;
   overdueDefaultersByEmail?: Record<string, OverdueDefaulterSummary>;
-  onRequestDriveShare: (queue: DriveShareQueueState) => void;
 }
 
 function formatDateTime(ts: AccessRequestRecord['createdAt']): string {
@@ -92,7 +86,6 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
   trackVideos,
   adminUid,
   overdueDefaultersByEmail,
-  onRequestDriveShare,
 }) => {
   const [emailInput, setEmailInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -186,19 +179,25 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
         });
       }
 
-      if (newlyApprovedEmails.length > 0 && trackVideos.length > 0) {
-        onRequestDriveShare({
-          title: `Share ${teamLabel} Videos on Google Drive`,
-          subtitle: `Grant Viewer access on ${trackVideos.length} ${teamLabel} video(s) to the newly added team member(s).`,
-          videos: trackVideos.map((v) => ({
-            id: v.id,
-            title: v.title,
-            driveFileId: v.driveFileId,
-          })),
-          emails: newlyApprovedEmails,
-          needsPickerNotice: false,
-          errorText: null,
-        });
+      if (newlyApprovedEmails.length > 0) {
+        if (trackVideos.length > 0) {
+          void autoShareDriveTrackSilently({
+            videos: trackVideos,
+            emails: newlyApprovedEmails,
+            accessToken: getCachedDriveAccessToken(),
+          });
+        }
+        void Promise.allSettled(
+          newlyApprovedEmails.map((email) =>
+            pushCrmPortalSyncEvent({
+              eventType: 'team_access_updated',
+              email,
+              operationsAccess: team === 'operations' ? true : undefined,
+              salesAccess: team === 'sales' ? true : undefined,
+              customAccess: team === 'custom' ? true : undefined,
+            }),
+          ),
+        );
       }
     } catch (err) {
       setFeedback({
@@ -212,7 +211,22 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
 
   const handleRevoke = async (email: string) => {
     try {
+      const targetMember = members.find(
+        (m) => normalizeEmail(m.email) === normalizeEmail(email),
+      );
       await revokeTeamAccessEmail(email, team, adminUid);
+      void sendAccessRevokedEmail({
+        toEmail: email,
+        toName: targetMember?.displayName,
+        team,
+      });
+      void pushCrmPortalSyncEvent({
+        eventType: 'team_access_updated',
+        email: normalizeEmail(email),
+        operationsAccess: team === 'operations' ? false : undefined,
+        salesAccess: team === 'sales' ? false : undefined,
+        customAccess: team === 'custom' ? false : undefined,
+      });
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -232,29 +246,6 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
           <span className="font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap block">
             {members.length} authorized
           </span>
-          {trackVideos.length > 0 && members.length > 0 && (
-            <button
-              type="button"
-              onClick={() =>
-                onRequestDriveShare({
-                  title: `Sync ${teamLabel} Google Drive Video Access`,
-                  subtitle: `Ensure all ${members.length} ${teamLabel} member(s) have Google Drive Viewer access to ${trackVideos.length} assigned video(s).`,
-                  videos: trackVideos.map((v) => ({
-                    id: v.id,
-                    title: v.title,
-                    driveFileId: v.driveFileId,
-                  })),
-                  emails: members.map((m) => normalizeEmail(m.email)).filter(Boolean),
-                  needsPickerNotice: false,
-                  errorText: null,
-                })
-              }
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#0D2C45] bg-teal-50 border border-teal-200 rounded hover:bg-teal-100 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <Share2 className="w-3 h-3 text-[#1F6E82]" />
-              <span>Share Videos</span>
-            </button>
-          )}
           {panelDefaulterCount > 0 && (
             <span className="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-rose-700 tabular-nums whitespace-nowrap mt-0.5">
               <AlertTriangle className="w-3 h-3 shrink-0" />
@@ -411,9 +402,6 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     text: string;
   } | null>(null);
 
-  const [driveShareQueue, setDriveShareQueue] = useState<DriveShareQueueState | null>(null);
-  const [sharingDrive, setSharingDrive] = useState(false);
-
   const operationsVideos = useMemo(() => collectVideosForTrack(videos, 'operations'), [videos]);
   const salesVideos = useMemo(() => collectVideosForTrack(videos, 'sales'), [videos]);
   const customVideos = useMemo(() => collectVideosForTrack(videos, 'custom'), [videos]);
@@ -459,19 +447,18 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
       });
 
       if (salesVideos.length > 0) {
-        setDriveShareQueue({
-          title: 'Share Sales Training Videos on Google Drive',
-          subtitle: `Grant Google Drive Viewer access on ${salesVideos.length} Sales training video(s) to ${reqRecord.email}.`,
-          videos: salesVideos.map((v) => ({
-            id: v.id,
-            title: v.title,
-            driveFileId: v.driveFileId,
-          })),
+        void autoShareDriveTrackSilently({
+          videos: salesVideos,
           emails: [normalizeEmail(reqRecord.email)],
-          needsPickerNotice: false,
-          errorText: null,
+          accessToken: getCachedDriveAccessToken(),
         });
       }
+      void pushCrmPortalSyncEvent({
+        eventType: 'team_access_updated',
+        email: normalizeEmail(reqRecord.email),
+        fullName: reqRecord.displayName,
+        salesAccess: true,
+      });
     } catch (err) {
       setApprovalFeedback({
         type: 'error',
@@ -482,85 +469,22 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     }
   };
 
-  const handleConfirmDriveQueueShare = async ({
-    makeLinkViewable,
-  }: {
-    makeLinkViewable: boolean;
-  }) => {
-    if (!driveShareQueue) return;
-    setSharingDrive(true);
-    setDriveShareQueue((prev) => (prev ? { ...prev, errorText: null } : null));
-    try {
-      const token = await ensureDriveAccessToken();
-      let sharedFiles = 0;
-      let needsPicker = false;
-      const errors: string[] = [];
-
-      for (const vid of driveShareQueue.videos) {
-        const res = await shareDriveFileWithAudience({
-          fileId: vid.driveFileId,
-          emails: driveShareQueue.emails,
-          makeLinkViewable,
-          accessToken: token,
-        });
-        if (res.needsPicker) {
-          needsPicker = true;
-        }
-        if (res.errors.length > 0) {
-          errors.push(`${vid.title}: ${res.errors[0]}`);
-        } else {
-          sharedFiles += 1;
-        }
-      }
-
-      if (needsPicker) {
-        setDriveShareQueue((prev) =>
-          prev
-            ? {
-                ...prev,
-                needsPickerNotice: true,
-                errorText:
-                  errors[0] ??
-                  'Select this video via "Pick from Google Drive" in Upload & Videos to enable per-file Drive sharing.',
-              }
-            : null,
-        );
-        return;
-      }
-
-      if (errors.length > 0 && sharedFiles === 0) {
-        setDriveShareQueue((prev) => (prev ? { ...prev, errorText: errors[0] } : null));
-        return;
-      }
-
-      setApprovalFeedback({
-        type: 'success',
-        text: `Updated Google Drive Viewer access across ${sharedFiles}/${driveShareQueue.videos.length} training video(s).`,
-      });
-      setDriveShareQueue(null);
-    } catch (err) {
-      setDriveShareQueue((prev) =>
-        prev
-          ? {
-              ...prev,
-              errorText:
-                err instanceof Error ? err.message : 'Unable to share Google Drive videos.',
-            }
-          : null,
-      );
-    } finally {
-      setSharingDrive(false);
-    }
-  };
-
   const handleRejectRequest = async (email: string) => {
     setProcessingEmail(email);
     setApprovalFeedback(null);
     try {
+      const targetReq = accessRequests.find(
+        (r) => normalizeEmail(r.email) === normalizeEmail(email),
+      );
       await rejectSalesAccessRequest(email, adminUid, 'Declined by administrator');
+      void sendAccessRequestDeclinedEmail({
+        toEmail: email,
+        toName: targetReq?.displayName,
+        remark: 'Declined by administrator',
+      });
       setApprovalFeedback({
         type: 'success',
-        text: `Declined Sales access request for ${email}.`,
+        text: `Declined Sales access request for ${email} and sent notification email from admin@racforge.com.`,
       });
     } catch (err) {
       setApprovalFeedback({
@@ -682,19 +606,23 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         });
       }
 
-      if (newlyPreApproved.length > 0 && salesVideos.length > 0) {
-        setDriveShareQueue({
-          title: 'Share Sales Training Videos on Google Drive',
-          subtitle: `Grant Google Drive Viewer access on ${salesVideos.length} Sales training video(s) to the ${newlyPreApproved.length} newly invited & pre-approved BDM candidate(s).`,
-          videos: salesVideos.map((v) => ({
-            id: v.id,
-            title: v.title,
-            driveFileId: v.driveFileId,
-          })),
-          emails: newlyPreApproved,
-          needsPickerNotice: false,
-          errorText: null,
-        });
+      if (newlyPreApproved.length > 0) {
+        if (salesVideos.length > 0) {
+          void autoShareDriveTrackSilently({
+            videos: salesVideos,
+            emails: newlyPreApproved,
+            accessToken: getCachedDriveAccessToken(),
+          });
+        }
+        void Promise.allSettled(
+          newlyPreApproved.map((email) =>
+            pushCrmPortalSyncEvent({
+              eventType: 'team_access_updated',
+              email,
+              salesAccess: true,
+            }),
+          ),
+        );
       }
     } catch (err) {
       setInviteFeedback({
@@ -975,7 +903,6 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           trackVideos={operationsVideos}
           adminUid={adminUid}
           overdueDefaultersByEmail={overdueDefaultersByEmail}
-          onRequestDriveShare={setDriveShareQueue}
         />
 
         <AccessWindowPanel
@@ -986,7 +913,6 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           trackVideos={salesVideos}
           adminUid={adminUid}
           overdueDefaultersByEmail={overdueDefaultersByEmail}
-          onRequestDriveShare={setDriveShareQueue}
         />
 
         <AccessWindowPanel
@@ -997,7 +923,6 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           trackVideos={customVideos}
           adminUid={adminUid}
           overdueDefaultersByEmail={overdueDefaultersByEmail}
-          onRequestDriveShare={setDriveShareQueue}
         />
       </div>
 
@@ -1084,21 +1009,6 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         </div>
       </section>
 
-      <DriveShareConfirmModal
-        isOpen={Boolean(driveShareQueue)}
-        title={driveShareQueue?.title ?? 'Share Google Drive Access'}
-        subtitle={
-          driveShareQueue?.subtitle ??
-          'Grant Viewer access on assigned training videos to authorized learners.'
-        }
-        videos={driveShareQueue?.videos ?? []}
-        emails={driveShareQueue?.emails ?? []}
-        busy={sharingDrive}
-        needsPickerNotice={driveShareQueue?.needsPickerNotice ?? false}
-        errorText={driveShareQueue?.errorText ?? null}
-        onConfirm={(opts) => void handleConfirmDriveQueueShare(opts)}
-        onCancel={() => !sharingDrive && setDriveShareQueue(null)}
-      />
     </div>
   );
 };

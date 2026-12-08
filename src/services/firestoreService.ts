@@ -400,6 +400,7 @@ function mapUserProfileData(
     address: String(data.address ?? ''),
     nationalIdNumber: String(data.nationalIdNumber ?? ''),
     contactEmail: normalizeEmail(String(data.contactEmail ?? data.email ?? '')),
+    preferredPaymentMethod: String(data.preferredPaymentMethod ?? ''),
     onboardingProfileCompletedAt:
       (data.onboardingProfileCompletedAt as UserProfileRecord['onboardingProfileCompletedAt']) ??
       null,
@@ -532,6 +533,7 @@ export async function syncSignedInUserProfile(
           address: '',
           nationalIdNumber: '',
           contactEmail: email,
+          preferredPaymentMethod: '',
           onboardingProfileCompletedAt: null,
           acceptedLegalAt: null,
           acceptedLegalVersion: recordAcceptanceNow ? LEGAL_POLICY_VERSION : '',
@@ -560,6 +562,9 @@ export async function saveOnboardingProfile(
     .trim()
     .slice(0, BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX);
   const contactEmail = normalizeEmail(input.contactEmail);
+  const preferredPaymentMethod = (input.preferredPaymentMethod ?? 'PayPal')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX);
 
   if (legalName.length < 2) {
     throw new Error('Please enter your full name as per your National ID proof.');
@@ -590,6 +595,7 @@ export async function saveOnboardingProfile(
       address,
       nationalIdNumber,
       contactEmail,
+      preferredPaymentMethod,
       onboardingProfileCompletedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -608,6 +614,7 @@ export async function saveOnboardingProfile(
         address,
         nationalIdNumber,
         contactEmail,
+        preferredPaymentMethod,
         onboardingProfileCompletedAtIso: new Date().toISOString(),
       },
       actorUid: user.uid,
@@ -628,6 +635,7 @@ export async function saveOnboardingProfile(
       address,
       nationalIdNumber,
       contactEmail,
+      preferredPaymentMethod,
       onboardingProfileCompletedAt: null,
       acceptedLegalAt: null,
       acceptedLegalVersion: LEGAL_POLICY_VERSION,

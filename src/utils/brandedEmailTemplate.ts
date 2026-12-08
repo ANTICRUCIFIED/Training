@@ -473,3 +473,404 @@ export function buildCertificateIssuedEmail(params: {
     }),
   };
 }
+
+export function buildFirstLoginProfileConfirmedEmail(params: {
+  recipientEmail: string;
+  legalName: string;
+  phone: string;
+  country: string;
+  nationalIdNumber: string;
+  address: string;
+  preferredPaymentMethod?: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(params.legalName.trim() || 'Team Member');
+  const safeEmail = escapeHtml(params.recipientEmail.trim().toLowerCase());
+  const safePhone = escapeHtml(params.phone.trim());
+  const safeCountry = escapeHtml(params.country.trim());
+  const safeNationalId = escapeHtml(params.nationalIdNumber.trim());
+  const safeAddress = escapeHtml(params.address.trim());
+  const safePayment = escapeHtml((params.preferredPaymentMethod ?? 'PayPal').trim() || 'PayPal');
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Identity &amp; Agreement Profile Saved</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      Your verified first-login onboarding profile has been saved in the <strong>RAC Forge Training Academy Portal</strong> and linked to your contractor &amp; certificate records.
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;font-size:13px;line-height:1.65;color:#1e293b;">
+          <div><strong>Legal Name:</strong> ${safeName}</div>
+          <div><strong>Verified Gmail:</strong> <span style="font-family:Courier,monospace;">${safeEmail}</span></div>
+          <div><strong>Phone:</strong> <span style="font-family:Courier,monospace;">${safePhone}</span></div>
+          <div><strong>Country:</strong> ${safeCountry}</div>
+          <div><strong>National ID No.:</strong> <span style="font-family:Courier,monospace;">${safeNationalId}</span></div>
+          <div><strong>Address:</strong> ${safeAddress}</div>
+          <div><strong>Preferred Payout Method:</strong> ${safePayment}</div>
+        </td>
+      </tr>
+    </table>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Continue Training Modules</a>
+    </div>
+  `;
+
+  return {
+    subject: 'RAC Forge Training Portal — Identity & Agreement Profile Verified',
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Training Administration',
+    }),
+  };
+}
+
+export function buildAccessRequestDeclinedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  remark?: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Applicant',
+  );
+  const safeEmail = escapeHtml(params.toEmail.trim().toLowerCase());
+  const safeRemark = escapeHtml(
+    (params.remark ?? '').trim() ||
+      'Your application did not meet our current Sales Team BDM intake criteria.',
+  );
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Sales BDM Access Request Update</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      Thank you for your interest in the <strong>Independent Business Development Manager (BDM)</strong> training track at <strong>RAC Forge Pvt. Ltd.</strong> At this time, your request for <strong>${safeEmail}</strong> was declined by an administrator.
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#fff1f2;border:1px solid #fecdd3;border-radius:8px;">
+      <tr>
+        <td style="padding:14px 16px;color:#881337;font-size:13px;line-height:1.6;">
+          <strong>Administrator Remark:</strong> ${safeRemark}
+        </td>
+      </tr>
+    </table>
+    <p style="margin:0 0 16px;font-size:13px;color:#475569;">
+      If you would like to update your details and resubmit your request, sign back in at <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;">${safePortal}</a>.
+    </p>
+  `;
+
+  return {
+    subject: 'RAC Forge Training Portal — Update on Your Sales BDM Access Request',
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Training Administration',
+    }),
+  };
+}
+
+export function buildAccessRevokedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  teamLabel: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Team Member',
+  );
+  const safeTeam = escapeHtml(params.teamLabel);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Training Access Window Updated</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      Please note that your access to the <strong>${safeTeam}</strong> window on the RAC Forge Training Portal has been revoked by an administrator.
+    </p>
+    <p style="margin:0;font-size:13px;color:#475569;">
+      If you believe this was done in error, please reply to <a href="mailto:${TRAINING_MAIL_SENDER}" style="color:#2563eb;">${TRAINING_MAIL_SENDER}</a>.
+    </p>
+  `;
+
+  return {
+    subject: `RAC Forge Training Portal — ${params.teamLabel} Access Updated`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Training Administration',
+    }),
+  };
+}
+
+export function buildNewModuleAssignedEmail(params: {
+  videoTitle: string;
+  stageLabel: string;
+  passingScore: number;
+}): { subject: string; html: string } {
+  const safeTitle = escapeHtml(params.videoTitle.trim());
+  const safeStage = escapeHtml(params.stageLabel.trim());
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">New Training Module Published</h1>
+    <p style="margin:0 0 14px;">Hello,</p>
+    <p style="margin:0 0 14px;">
+      A new training module has been added to your track on the <strong>RAC Forge Training Academy Portal</strong>:
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;font-size:13px;line-height:1.6;">
+          <div style="font-size:15px;font-weight:700;color:#0f172a;margin-bottom:4px;">${safeTitle}</div>
+          <div style="color:#475569;">Stage: <strong>${safeStage}</strong> &middot; Passing Score: <strong>${params.passingScore}%</strong></div>
+        </td>
+      </tr>
+    </table>
+    <p style="margin:0 0 16px;font-size:13px;color:#475569;">
+      Remember to complete unlocked modules and their assessment within your 24-hour completion window.
+    </p>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Open Training Module</a>
+    </div>
+  `;
+
+  return {
+    subject: `New RAC Forge Training Module: ${params.videoTitle.trim()}`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Training Administration',
+    }),
+  };
+}
+
+export function buildSalesContractInvitedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  contractRefNo: string;
+  trainingDeadline?: string;
+  invitedNote?: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Candidate',
+  );
+  const safeEmail = escapeHtml(params.toEmail.trim().toLowerCase());
+  const safeRef = escapeHtml(params.contractRefNo.trim());
+  const safeDeadline = escapeHtml((params.trainingDeadline ?? '').trim());
+  const safeNote = escapeHtml((params.invitedNote ?? '').trim());
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Sales Contractor Agreement Ready for Digital Signing</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      An official <strong>Independent Business Development Manager (BDM) Contractor Agreement</strong> with <strong>RAC Forge Pvt. Ltd.</strong> has been issued to <strong>${safeEmail}</strong>.
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;font-size:13px;line-height:1.65;">
+          <div><strong>Contract Reference:</strong> <span style="font-family:Courier,monospace;">${safeRef || 'Assigned on Portal'}</span></div>
+          ${safeDeadline ? `<div><strong>Training Deadline:</strong> ${safeDeadline}</div>` : ''}
+          ${safeNote ? `<div><strong>Administrator Note:</strong> ${safeNote}</div>` : ''}
+        </td>
+      </tr>
+    </table>
+    <p style="margin:0 0 16px;font-size:13px;color:#475569;">
+      Signing and submitting this agreement unlocks your After-Onboarding training modules and enables CRM login clearance once verified.
+    </p>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#1F6E82;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Review &amp; Sign Agreement</a>
+    </div>
+  `;
+
+  return {
+    subject: `Action Required: Sign Your RAC Forge Sales Contractor Agreement (${params.contractRefNo})`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'Atul Sharma Sankhyayan',
+      signOffDesignation: 'Authorized Signatory · RAC Forge Private Limited',
+    }),
+  };
+}
+
+export function buildSalesContractSubmittedLearnerEmail(params: {
+  learnerName: string;
+  recipientEmail: string;
+  contractRefNo: string;
+  countryName: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(params.learnerName.trim() || 'Contractor');
+  const safeRef = escapeHtml(params.contractRefNo.trim() || 'Pending');
+  const safeCountry = escapeHtml(params.countryName.trim() || 'India');
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Signed Agreement Submitted — Under Admin Review</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      We have received your signed <strong>Sales Contractor Agreement</strong> (Ref: <span style="font-family:Courier,monospace;">${safeRef}</span>, Jurisdiction: <strong>${safeCountry}</strong>).
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;">
+      <tr>
+        <td style="padding:14px 16px;color:#065f46;font-size:13px;line-height:1.6;">
+          <strong>Next Steps:</strong> Your After-Onboarding training modules are now unlocked. Once our authorized signatory approves your agreement, your countersigned PDF and RAC Forge CRM login will be activated automatically.
+        </td>
+      </tr>
+    </table>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Continue to Training Portal</a>
+    </div>
+  `;
+
+  return {
+    subject: `Sales Contractor Agreement Received (${params.contractRefNo}) — RAC Forge Pvt. Ltd.`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Contract Administration',
+    }),
+  };
+}
+
+export function buildSalesContractApprovedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  contractRefNo: string;
+  remark?: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Partner',
+  );
+  const safeRef = escapeHtml(params.contractRefNo.trim());
+  const safeRemark = escapeHtml((params.remark ?? '').trim());
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Sales Contractor Agreement Approved — CRM Unlocked</h1>
+    <p style="margin:0 0 14px;">Congratulations ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      Your <strong>Sales Contractor Agreement</strong> (<span style="font-family:Courier,monospace;">${safeRef}</span>) has been reviewed and officially approved by <strong>RAC Forge Pvt. Ltd.</strong>
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;color:#065f46;font-size:13px;line-height:1.65;">
+          <div><strong>Countersigned PDF:</strong> Available for immediate download inside the Sales Contract tab.</div>
+          <div><strong>RAC Forge CRM Access:</strong> Your email is now <strong>cleared for CRM login</strong>.</div>
+          ${safeRemark ? `<div style="margin-top:6px;"><strong>Signatory Remark:</strong> ${safeRemark}</div>` : ''}
+        </td>
+      </tr>
+    </table>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Download Signed Agreement PDF</a>
+    </div>
+  `;
+
+  return {
+    subject: `Approved: Sales Contractor Agreement (${params.contractRefNo}) & CRM Access Unlocked`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'Atul Sharma Sankhyayan',
+      signOffDesignation: 'Authorized Signatory · RAC Forge Private Limited',
+    }),
+  };
+}
+
+export function buildSalesContractChangesRequestedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  contractRefNo: string;
+  remark: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Contractor',
+  );
+  const safeRef = escapeHtml(params.contractRefNo.trim());
+  const safeRemark = escapeHtml(params.remark.trim());
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Action Required: Updates Requested on Your Sales Contract</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      An administrator has reviewed your submitted Sales Contractor Agreement (<span style="font-family:Courier,monospace;">${safeRef}</span>) and requested revisions before final approval.
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#fffbeb;border:1px solid #fde68a;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;color:#78350f;font-size:13px;line-height:1.6;">
+          <strong>Administrator Remark:</strong> ${safeRemark}
+        </td>
+      </tr>
+    </table>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Update &amp; Re-Submit Agreement</a>
+    </div>
+  `;
+
+  return {
+    subject: `Updates Requested: Sales Contractor Agreement (${params.contractRefNo})`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Contract Administration',
+    }),
+  };
+}
+
+export type AdminAlertEventType =
+  | 'signup_request_submitted'
+  | 'first_login_profile_completed'
+  | 'sales_contract_submitted'
+  | 'onboarding_completed'
+  | 'certificate_issued'
+  | 'proctoring_alert';
+
+export function buildAdminAlertEmail(params: {
+  eventType: AdminAlertEventType;
+  learnerEmail: string;
+  learnerName: string;
+  detailLines: Array<{ label: string; value: string }>;
+  headline: string;
+  summary: string;
+  subject: string;
+}): { subject: string; html: string } {
+  const safeHeadline = escapeHtml(params.headline);
+  const safeSummary = escapeHtml(params.summary);
+  const safeLearnerName = escapeHtml(params.learnerName);
+  const safeLearnerEmail = escapeHtml(params.learnerEmail);
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const rowsHtml = params.detailLines
+    .filter((item) => item.value.trim().length > 0)
+    .map(
+      (item) =>
+        `<div style="margin-bottom:4px;"><strong>${escapeHtml(item.label)}:</strong> ${escapeHtml(item.value)}</div>`,
+    )
+    .join('');
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 10px;font-size:19px;line-height:1.3;color:#0f172a;">${safeHeadline}</h1>
+    <p style="margin:0 0 14px;">${safeSummary}</p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;font-size:13px;line-height:1.6;color:#1e293b;">
+          <div style="margin-bottom:4px;"><strong>User Name:</strong> ${safeLearnerName}</div>
+          <div style="margin-bottom:8px;"><strong>Google Account:</strong> <span style="font-family:Courier,monospace;">${safeLearnerEmail}</span></div>
+          ${rowsHtml}
+        </td>
+      </tr>
+    </table>
+    <div style="margin:20px 0 8px;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:13px;font-weight:700;text-decoration:none;padding:11px 20px;border-radius:8px;">Open Admin Portal</a>
+    </div>
+  `;
+
+  return {
+    subject: params.subject,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Automated Alerts',
+      signOffDesignation: 'Training Portal Event Monitor',
+    }),
+  };
+}
+

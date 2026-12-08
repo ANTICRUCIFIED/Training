@@ -106,6 +106,7 @@ export interface UserProfileRecord {
   address: string;
   nationalIdNumber: string;
   contactEmail: string;
+  preferredPaymentMethod?: string;
   onboardingProfileCompletedAt: Timestamp | null;
   acceptedLegalAt?: Timestamp | null;
   acceptedLegalVersion?: string;
@@ -250,6 +251,7 @@ export interface OnboardingProfileInput {
   address: string;
   nationalIdNumber: string;
   contactEmail: string;
+  preferredPaymentMethod?: string;
 }
 
 export type BackupScope = 'learner' | 'admin';

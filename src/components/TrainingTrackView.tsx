@@ -35,7 +35,9 @@ import {
 } from '../services/firestoreService';
 import {
   getTeamDisplayLabel,
+  pushCrmPortalSyncEvent,
   resolveDirectVideoStream,
+  sendAdminAlertEmail,
   sendLearnerLifecycleEmail,
 } from '../services/mailNotificationService';
 import type {
@@ -418,6 +420,17 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         details: params.details ?? params.message,
         cameraStatus: params.cameraStatusOverride ?? toFirestoreCameraStatus(cameraUiStateRef.current),
       });
+
+      if (params.severity === 'critical') {
+        void sendAdminAlertEmail({
+          eventType: 'proctoring_alert',
+          learnerName: learnerDisplayName,
+          videoTitle: activeVideo.title,
+          alertLabel: params.eventLabel,
+          alertDetails: params.details ?? params.message,
+          dedupeKey: `admin_proctor_${user.uid}_${activeVideo.id}_${params.eventType}`,
+        });
+      }
     }
   };
 
@@ -915,15 +928,28 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         (v) => v.id === video.id || Boolean(progressMap[v.id]?.passed),
       );
       if (allPreNowPassed) {
+        const trackLabel = getTeamDisplayLabel(track);
         const res = await sendLearnerLifecycleEmail({
           eventType: 'onboarding_completed',
           learnerName: learnerDisplayName,
-          trackLabel: getTeamDisplayLabel(track),
+          trackLabel,
           dedupeKey: `onboarding_done_${user.uid}_${track}`,
         });
         if (res.ok) {
           dispatchedLabels.push('Onboarding Completion email');
         }
+        void sendAdminAlertEmail({
+          eventType: 'onboarding_completed',
+          learnerName: learnerDisplayName,
+          trackLabel,
+          dedupeKey: `admin_onboarding_done_${user.uid}_${track}`,
+        });
+        void pushCrmPortalSyncEvent({
+          eventType: 'onboarding_completed',
+          email: userEmail,
+          fullName: learnerDisplayName,
+          trackLabel,
+        });
       }
     }
 
@@ -943,6 +969,25 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       if (res.ok) {
         dispatchedLabels.push('Preliminary Training Certificate email');
       }
+      void sendAdminAlertEmail({
+        eventType: 'certificate_issued',
+        learnerName: learnerDisplayName,
+        certificateType: 'preliminary',
+        certificateId: certId,
+        issueDate,
+        roleTitle: roleInfo.roleTitle,
+        videoTitle: video.title,
+        dedupeKey: `admin_cert_prelim_${user.uid}_${video.id}_${roleKey}`,
+      });
+      void pushCrmPortalSyncEvent({
+        eventType: 'certificate_issued',
+        email: userEmail,
+        fullName: learnerDisplayName,
+        certificateType: 'preliminary',
+        certificateId: certId,
+        roleTitle: roleInfo.roleTitle,
+        issueDate,
+      });
     }
 
     // 3. Course Completion Certificate email
@@ -964,6 +1009,25 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       if (res.ok) {
         dispatchedLabels.push('Course Completion Certificate email');
       }
+      void sendAdminAlertEmail({
+        eventType: 'certificate_issued',
+        learnerName: learnerDisplayName,
+        certificateType: 'course_completion',
+        certificateId: certId,
+        issueDate,
+        roleTitle: roleInfo.roleTitle,
+        videoTitle: video.title,
+        dedupeKey: `admin_cert_course_${user.uid}_${video.id}_${roleKey}`,
+      });
+      void pushCrmPortalSyncEvent({
+        eventType: 'certificate_issued',
+        email: userEmail,
+        fullName: learnerDisplayName,
+        certificateType: 'course_completion',
+        certificateId: certId,
+        roleTitle: roleInfo.roleTitle,
+        issueDate,
+      });
     }
 
     if (dispatchedLabels.length > 0) {

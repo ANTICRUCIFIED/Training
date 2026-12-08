@@ -1,12 +1,19 @@
 import { auth, getCachedDriveAccessToken } from '../firebase';
 import type { TrackSegment } from '../types';
 import {
+  buildAccessRequestDeclinedEmail,
+  buildAccessRevokedEmail,
+  buildNewModuleAssignedEmail,
   buildPortalInvitationEmail,
+  buildSalesContractApprovedEmail,
+  buildSalesContractChangesRequestedEmail,
+  buildSalesContractInvitedEmail,
   buildTraineeWelcomeEmail,
   escapeHtml,
   TRAINING_MAIL_SENDER,
   TRAINING_PORTAL_URL,
   wrapBrandedEmail,
+  type AdminAlertEventType,
 } from '../utils/brandedEmailTemplate';
 
 export { escapeHtml, TRAINING_MAIL_SENDER, TRAINING_PORTAL_URL, wrapBrandedEmail };
@@ -150,10 +157,125 @@ export async function sendPortalInvitationEmail(params: {
   });
 }
 
+export async function sendAccessRequestDeclinedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  remark?: string;
+}): Promise<TrainingNotificationResult> {
+  const built = buildAccessRequestDeclinedEmail(params);
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Applicant',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
+export async function sendAccessRevokedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  team: TrackSegment;
+}): Promise<TrainingNotificationResult> {
+  const teamLabel = getTeamDisplayLabel(params.team);
+  const built = buildAccessRevokedEmail({
+    toEmail: params.toEmail,
+    toName: params.toName,
+    teamLabel,
+  });
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Team Member',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
+export async function sendNewModuleAssignedEmail(params: {
+  toEmail: string;
+  videoTitle: string;
+  stageLabel: string;
+  passingScore: number;
+}): Promise<TrainingNotificationResult> {
+  const built = buildNewModuleAssignedEmail({
+    videoTitle: params.videoTitle,
+    stageLabel: params.stageLabel,
+    passingScore: params.passingScore,
+  });
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: params.toEmail.split('@')[0] || 'Team Member',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
+export async function sendSalesContractInvitedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  contractRefNo: string;
+  trainingDeadline?: string;
+  invitedNote?: string;
+}): Promise<TrainingNotificationResult> {
+  const built = buildSalesContractInvitedEmail(params);
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Candidate',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
+export async function sendSalesContractApprovedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  contractRefNo: string;
+  remark?: string;
+}): Promise<TrainingNotificationResult> {
+  const built = buildSalesContractApprovedEmail(params);
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Partner',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
+export async function sendSalesContractChangesRequestedEmail(params: {
+  toEmail: string;
+  toName?: string;
+  contractRefNo: string;
+  remark: string;
+}): Promise<TrainingNotificationResult> {
+  const built = buildSalesContractChangesRequestedEmail(params);
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Contractor',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
 export type LearnerLifecycleEmailPayload =
   | {
       eventType: 'signup_request_received';
       learnerName?: string;
+      dedupeKey?: string;
+    }
+  | {
+      eventType: 'first_login_profile_completed';
+      learnerName: string;
+      phone: string;
+      country: string;
+      nationalIdNumber: string;
+      address: string;
+      preferredPaymentMethod?: string;
+      dedupeKey?: string;
+    }
+  | {
+      eventType: 'sales_contract_submitted';
+      learnerName: string;
+      contractRefNo: string;
+      countryName: string;
       dedupeKey?: string;
     }
   | {
@@ -256,6 +378,154 @@ export async function sendLearnerLifecycleEmail(
         err instanceof Error
           ? err.message
           : 'Network error while calling /api/mail/learner-event.',
+    };
+  }
+}
+
+export interface AdminAlertPayload {
+  eventType: AdminAlertEventType;
+  learnerName?: string;
+  note?: string;
+  phone?: string;
+  country?: string;
+  nationalIdNumber?: string;
+  address?: string;
+  preferredPaymentMethod?: string;
+  contractRefNo?: string;
+  countryName?: string;
+  trackLabel?: string;
+  certificateType?: 'preliminary' | 'course_completion';
+  certificateId?: string;
+  issueDate?: string;
+  roleTitle?: string;
+  videoTitle?: string;
+  alertLabel?: string;
+  alertDetails?: string;
+  dedupeKey?: string;
+}
+
+/**
+ * Triggers a server-rendered administrator alert email sent to sankhyayan@gmail.com
+ * and racforge@gmail.com via /api/mail/admin-alert. Non-blocking; respects dedupeKey.
+ */
+export async function sendAdminAlertEmail(
+  payload: AdminAlertPayload,
+): Promise<TrainingNotificationResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return { ok: false, code: 'UNAUTHENTICATED', error: 'User must be signed in.' };
+  }
+
+  if (readEmailSentFlag(payload.dedupeKey)) {
+    return { ok: true, sender: TRAINING_MAIL_SENDER };
+  }
+
+  try {
+    const idToken = await currentUser.getIdToken();
+    const { dedupeKey, ...bodyPayload } = payload;
+    const response = await fetch('/api/mail/admin-alert', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(bodyPayload),
+    });
+
+    let data: { ok?: boolean; code?: string; error?: string } = {};
+    try {
+      data = (await response.json()) as typeof data;
+    } catch {
+      // ignore non-JSON
+    }
+
+    if (!response.ok || !data.ok) {
+      return {
+        ok: false,
+        code: data.code ?? `HTTP_${response.status}`,
+        error: data.error ?? `Admin alert dispatch failed (HTTP ${response.status}).`,
+      };
+    }
+
+    writeEmailSentFlag(dedupeKey);
+    return { ok: true, sender: TRAINING_MAIL_SENDER };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'NETWORK_ERROR',
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Network error while calling /api/mail/admin-alert.',
+    };
+  }
+}
+
+export interface CrmSyncEventPayload {
+  eventType:
+    | 'first_login_profile_completed'
+    | 'team_access_updated'
+    | 'certificate_issued'
+    | 'sales_contract_updated'
+    | 'onboarding_completed'
+    | 'full_sync';
+  email: string;
+  fullName?: string;
+  phone?: string;
+  country?: string;
+  address?: string;
+  nationalIdNumber?: string;
+  preferredPaymentMethod?: string;
+  operationsAccess?: boolean;
+  salesAccess?: boolean;
+  customAccess?: boolean;
+  contractStatus?: string;
+  contractRefNo?: string;
+  certificateType?: 'preliminary' | 'course_completion';
+  certificateId?: string;
+  roleTitle?: string;
+  issueDate?: string;
+  trackLabel?: string;
+}
+
+/**
+ * Pushes verified training/profile/contract/certificate updates to the separate CRM portal
+ * webhook when RACFORGE_CRM_WEBHOOK_URL is configured on the server.
+ */
+export async function pushCrmPortalSyncEvent(
+  payload: CrmSyncEventPayload,
+): Promise<{ ok: boolean; synced?: boolean; skipped?: boolean; error?: string }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return { ok: false, error: 'Sign-in required.' };
+  }
+
+  try {
+    const idToken = await currentUser.getIdToken();
+    const res = await fetch('/api/crm/sync-event', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      synced?: boolean;
+      skipped?: boolean;
+      error?: string;
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      synced: data.synced,
+      skipped: data.skipped,
+      error: data.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'CRM sync request failed.',
     };
   }
 }

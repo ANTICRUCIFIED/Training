@@ -29,6 +29,12 @@ import {
   syncAllCrmGateStatuses,
 } from '../services/firestoreService';
 import {
+  pushCrmPortalSyncEvent,
+  sendSalesContractApprovedEmail,
+  sendSalesContractChangesRequestedEmail,
+  sendSalesContractInvitedEmail,
+} from '../services/mailNotificationService';
+import {
   BLUEPRINT_LIMITS,
   type AdminUserRecord,
   type ContractCountryType,
@@ -349,9 +355,49 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
         alsoGrantSalesAccess,
       });
 
+      const invitedRecipients = Array.from(new Set([...res.sent, ...res.updated]));
+      let mailSentCount = 0;
+      if (invitedRecipients.length > 0) {
+        const mailResults = await Promise.allSettled(
+          invitedRecipients.map((recipientEmail) => {
+            const existing = contractByEmail.get(normalizeEmail(recipientEmail));
+            const prof = profileByEmail.get(normalizeEmail(recipientEmail));
+            return sendSalesContractInvitedEmail({
+              toEmail: recipientEmail,
+              toName: existing?.fullName || prof?.legalName,
+              contractRefNo: existing?.contractRefNo || 'RACF-SA-PENDING',
+              trainingDeadline:
+                trainingDeadline.trim() || existing?.trainingDeadline || undefined,
+              invitedNote: invitedNote.trim() || existing?.invitedNote || undefined,
+            });
+          }),
+        );
+        mailSentCount = mailResults.filter(
+          (r) => r.status === 'fulfilled' && r.value.ok,
+        ).length;
+
+        void Promise.allSettled(
+          invitedRecipients.map((recipientEmail) => {
+            const existing = contractByEmail.get(normalizeEmail(recipientEmail));
+            const prof = profileByEmail.get(normalizeEmail(recipientEmail));
+            return pushCrmPortalSyncEvent({
+              eventType: 'sales_contract_updated',
+              email: normalizeEmail(recipientEmail),
+              fullName: existing?.fullName || prof?.legalName,
+              salesAccess: alsoGrantSalesAccess ? true : undefined,
+              contractStatus: existing?.status ?? 'invited',
+              contractRefNo: existing?.contractRefNo ?? '',
+            });
+          }),
+        );
+      }
+
       const summaryParts: string[] = [];
       if (res.sent.length > 0) summaryParts.push(`Sent new contract to ${res.sent.length} email(s)`);
       if (res.updated.length > 0) summaryParts.push(`Updated ${res.updated.length} pending invite(s)`);
+      if (mailSentCount > 0) {
+        summaryParts.push(`Branded contract email sent from admin@racforge.com (${mailSentCount})`);
+      }
       if (res.skippedAlreadySigned.length > 0) {
         summaryParts.push(`${res.skippedAlreadySigned.length} already signed/approved (kept intact)`);
       }
@@ -388,8 +434,49 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
     setSyncMessage(null);
     try {
       const count = await syncAllCrmGateStatuses(teamAccessList, adminsList, contracts);
+
+      const teamMap = new Map<string, TeamAccessRecord>();
+      teamAccessList.forEach((m) => {
+        const em = normalizeEmail(m.email);
+        if (em) teamMap.set(em, m);
+      });
+
+      const allSyncEmails = new Set<string>();
+      teamMap.forEach((_, em) => allSyncEmails.add(em));
+      profileByEmail.forEach((_, em) => allSyncEmails.add(em));
+      contractByEmail.forEach((_, em) => allSyncEmails.add(em));
+
+      const webhookResults = await Promise.allSettled(
+        Array.from(allSyncEmails).map((em) => {
+          const teamRec = teamMap.get(em);
+          const prof = profileByEmail.get(em);
+          const ctr = contractByEmail.get(em);
+          return pushCrmPortalSyncEvent({
+            eventType: 'full_sync',
+            email: em,
+            fullName: ctr?.fullName || prof?.legalName,
+            phone: ctr?.phone || prof?.phone,
+            country: ctr?.countryName || prof?.country,
+            address: ctr?.address || prof?.address,
+            nationalIdNumber: ctr?.nationalIdNumber || prof?.nationalIdNumber,
+            preferredPaymentMethod: ctr?.paymentMethod || prof?.preferredPaymentMethod,
+            operationsAccess: teamRec?.operationsAccess,
+            salesAccess: teamRec?.salesAccess,
+            customAccess: teamRec?.customAccess,
+            contractStatus: ctr?.status,
+            contractRefNo: ctr?.contractRefNo,
+          });
+        }),
+      );
+
+      const syncedWebhookCount = webhookResults.filter(
+        (r) => r.status === 'fulfilled' && r.value.synced,
+      ).length;
+
       setSyncMessage(
-        `Synced ${count} zero-PII CRM gate record(s) (Admins & Operations marked exempt; Approved Sales unlocked; unsigned Sales blocked).`,
+        syncedWebhookCount > 0
+          ? `Synced ${count} CRM login gate record(s) AND pushed ${syncedWebhookCount} full learner/KYC/contract profile(s) to the CRM webhook.`
+          : `Synced ${count} zero-PII CRM gate record(s) (Admins & Operations marked exempt; Approved Sales unlocked; unsigned Sales blocked). Configure RACFORGE_CRM_WEBHOOK_URL in Training Portal environment secrets to also push full profile/certificate/contract records automatically.`,
       );
     } catch (err) {
       setSyncMessage(
@@ -412,6 +499,24 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
     setReviewError(null);
     try {
       await approveSalesContract(reviewContract, adminEmail, reviewNote);
+      void sendSalesContractApprovedEmail({
+        toEmail: reviewContract.email,
+        toName: reviewContract.fullName,
+        contractRefNo: reviewContract.contractRefNo,
+        remark: reviewNote,
+      });
+      void pushCrmPortalSyncEvent({
+        eventType: 'sales_contract_updated',
+        email: normalizeEmail(reviewContract.email),
+        fullName: reviewContract.fullName,
+        phone: reviewContract.phone,
+        country: reviewContract.countryName,
+        address: reviewContract.address,
+        nationalIdNumber: reviewContract.nationalIdNumber,
+        preferredPaymentMethod: reviewContract.paymentMethod,
+        contractStatus: 'approved',
+        contractRefNo: reviewContract.contractRefNo,
+      });
       setReviewContract(null);
     } catch (err) {
       setReviewError(err instanceof Error ? err.message : 'Unable to approve contract.');
@@ -431,6 +536,18 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
     try {
       const isExempt = operationsOrAdminEmails.has(normalizeEmail(reviewContract.email));
       await requestSalesContractChanges(reviewContract.email, adminEmail, reviewNote, isExempt);
+      void sendSalesContractChangesRequestedEmail({
+        toEmail: reviewContract.email,
+        toName: reviewContract.fullName,
+        contractRefNo: reviewContract.contractRefNo,
+        remark: reviewNote.trim(),
+      });
+      void pushCrmPortalSyncEvent({
+        eventType: 'sales_contract_updated',
+        email: normalizeEmail(reviewContract.email),
+        contractStatus: 'changes_requested',
+        contractRefNo: reviewContract.contractRefNo,
+      });
       setReviewContract(null);
     } catch (err) {
       setReviewError(err instanceof Error ? err.message : 'Unable to request changes.');
@@ -544,14 +661,14 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
             <div>
               <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-[#1F6E82]" />
-                <span>Cross-Project CRM Login Gate (Sales Only · Operations Exempt)</span>
+                <span>Cross-Project CRM Login Gate &amp; Full Portal Sync Setup</span>
               </h2>
               <p className="text-xs text-slate-600 mt-1 leading-relaxed max-w-3xl">
-                Every time you approve or revoke a Sales Contract here, this portal updates a
-                zero-PII hash flag in <span className="font-mono">crmContractChecks</span>.
-                Operations Team members and Admins are automatically marked exempt. Paste the setup
-                prompt below into your separate CRM app&apos;s AI Studio chat to activate the login
-                gate immediately.
+                Connects your separate CRM Firebase project with this Training Portal via both a
+                zero-PII <span className="font-mono">crmContractChecks</span> login gate (Operations
+                &amp; Admins exempt; approved Sales BDM unlocked) and real-time learner KYC,
+                certificate, and contract webhooks. Copy the setup prompt below into your CRM AI
+                Studio chat.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">

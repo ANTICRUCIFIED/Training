@@ -6,10 +6,14 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express, { type Request, type Response } from 'express';
 import {
+  buildAdminAlertEmail,
   buildCertificateIssuedEmail,
+  buildFirstLoginProfileConfirmedEmail,
   buildOnboardingCompletedEmail,
+  buildSalesContractSubmittedLearnerEmail,
   buildSignupRequestReceivedEmail,
   DEFAULT_COURSE_CERTIFICATE_TITLE,
+  type AdminAlertEventType,
 } from './src/utils/brandedEmailTemplate.ts';
 
 interface FirebaseAppletConfig {
@@ -31,6 +35,8 @@ interface MailNotifyRequestBody {
 
 type LearnerMailEventType =
   | 'signup_request_received'
+  | 'first_login_profile_completed'
+  | 'sales_contract_submitted'
   | 'onboarding_completed'
   | 'preliminary_certificate'
   | 'course_completion_certificate';
@@ -44,7 +50,43 @@ interface LearnerEventRequestBody {
   roleTitle?: unknown;
   courseTitle?: unknown;
   videoTitle?: unknown;
+  phone?: unknown;
+  country?: unknown;
+  nationalIdNumber?: unknown;
+  address?: unknown;
+  preferredPaymentMethod?: unknown;
+  contractRefNo?: unknown;
+  countryName?: unknown;
 }
+
+interface AdminAlertRequestBody {
+  eventType?: unknown;
+  learnerName?: unknown;
+  note?: unknown;
+  phone?: unknown;
+  country?: unknown;
+  nationalIdNumber?: unknown;
+  address?: unknown;
+  preferredPaymentMethod?: unknown;
+  contractRefNo?: unknown;
+  countryName?: unknown;
+  trackLabel?: unknown;
+  certificateType?: unknown;
+  certificateId?: unknown;
+  issueDate?: unknown;
+  roleTitle?: unknown;
+  videoTitle?: unknown;
+  alertLabel?: unknown;
+  alertDetails?: unknown;
+}
+
+type CrmSyncEventType =
+  | 'first_login_profile_completed'
+  | 'team_access_updated'
+  | 'certificate_issued'
+  | 'sales_contract_updated'
+  | 'onboarding_completed'
+  | 'full_sync';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
@@ -290,39 +332,38 @@ function validateMailBody(body: MailNotifyRequestBody):
   return { to_email, to_name, subject, html_body };
 }
 
-async function dispatchMailViaRelay(
-  payload: {
-    to_email: string;
-    to_name: string;
-    subject: string;
-    html_body: string;
-  },
-  res: Response,
-  dispatchedBy: string,
-): Promise<void> {
+async function postMailToRelay(payload: {
+  to_email: string;
+  to_name: string;
+  subject: string;
+  html_body: string;
+}): Promise<
+  | { ok: true }
+  | { ok: false; status: number; code: string; error: string }
+> {
   const relayBaseUrl = (process.env.RACFORGE_MAIL_RELAY_URL ?? '').trim();
   const relaySecret = (process.env.RACFORGE_MAIL_RELAY_SECRET ?? '').trim();
 
   if (!relayBaseUrl || !relaySecret) {
-    res.status(503).json({
+    return {
       ok: false,
+      status: 503,
       code: 'RELAY_NOT_CONFIGURED',
       error:
         'Mail relay is not configured. Set RACFORGE_MAIL_RELAY_URL and RACFORGE_MAIL_RELAY_SECRET in server environment secrets.',
-    });
-    return;
+    };
   }
 
   let dispatchUrl: string;
   try {
     dispatchUrl = buildRelayDispatchUrl(relayBaseUrl);
   } catch (err) {
-    res.status(500).json({
+    return {
       ok: false,
+      status: 500,
       code: 'INVALID_RELAY_URL',
       error: err instanceof Error ? err.message : 'Invalid RACFORGE_MAIL_RELAY_URL configuration.',
-    });
-    return;
+    };
   }
 
   try {
@@ -352,31 +393,55 @@ async function dispatchMailViaRelay(
       } catch {
         // ignore body read errors
       }
-      res.status(502).json({
+      return {
         ok: false,
+        status: 502,
         code: 'RELAY_ERROR',
         error: detail,
-      });
-      return;
+      };
     }
 
-    res.status(200).json({
-      ok: true,
-      sender: 'admin@racforge.com',
-      portal: 'TRAINING',
-      to_email: payload.to_email,
-      dispatchedBy,
-    });
+    return { ok: true };
   } catch (err) {
-    res.status(502).json({
+    return {
       ok: false,
+      status: 502,
       code: 'RELAY_UNREACHABLE',
       error:
         err instanceof Error
           ? `Could not reach mail relay: ${err.message}`
           : 'Could not reach mail relay.',
-    });
+    };
   }
+}
+
+async function dispatchMailViaRelay(
+  payload: {
+    to_email: string;
+    to_name: string;
+    subject: string;
+    html_body: string;
+  },
+  res: Response,
+  dispatchedBy: string,
+): Promise<void> {
+  const result = await postMailToRelay(payload);
+  if (!result.ok) {
+    res.status(result.status).json({
+      ok: false,
+      code: result.code,
+      error: result.error,
+    });
+    return;
+  }
+
+  res.status(200).json({
+    ok: true,
+    sender: 'admin@racforge.com',
+    portal: 'TRAINING',
+    to_email: payload.to_email,
+    dispatchedBy,
+  });
 }
 
 async function handleMailNotify(req: Request, res: Response): Promise<void> {
@@ -441,6 +506,8 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
   const eventType = typeof body.eventType === 'string' ? body.eventType : '';
   const allowedEvents = new Set<LearnerMailEventType>([
     'signup_request_received',
+    'first_login_profile_completed',
+    'sales_contract_submitted',
     'onboarding_completed',
     'preliminary_certificate',
     'course_completion_certificate',
@@ -469,6 +536,27 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
       built = buildSignupRequestReceivedEmail({
         recipientEmail,
         displayName: learnerName,
+      });
+      break;
+    }
+    case 'first_login_profile_completed': {
+      built = buildFirstLoginProfileConfirmedEmail({
+        recipientEmail,
+        legalName: learnerName,
+        phone: cleanSingleLine(body.phone, 40, '—'),
+        country: cleanSingleLine(body.country, 80, '—'),
+        nationalIdNumber: cleanSingleLine(body.nationalIdNumber, 80, '—'),
+        address: cleanSingleLine(body.address, 500, '—'),
+        preferredPaymentMethod: cleanSingleLine(body.preferredPaymentMethod, 200, 'PayPal'),
+      });
+      break;
+    }
+    case 'sales_contract_submitted': {
+      built = buildSalesContractSubmittedLearnerEmail({
+        learnerName,
+        recipientEmail,
+        contractRefNo: cleanSingleLine(body.contractRefNo, 64, 'Assigned'),
+        countryName: cleanSingleLine(body.countryName, 80, 'India'),
       });
       break;
     }
@@ -544,6 +632,368 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
     res,
     recipientEmail,
   );
+}
+
+/**
+ * Authenticated alert dispatcher for learner-triggered events notifying strictly
+ * server-allowlisted primary administrators (sankhyayan@gmail.com & racforge@gmail.com).
+ * Never accepts arbitrary recipient addresses or raw HTML from clients.
+ */
+async function handleAdminAlertEmail(req: Request, res: Response): Promise<void> {
+  const authResult = await authenticateBearerRequest(
+    req,
+    res,
+    'User sign-in is required to send administrator alerts.',
+  );
+  if (!authResult) return;
+
+  const body = (req.body ?? {}) as AdminAlertRequestBody;
+  const eventType = typeof body.eventType === 'string' ? body.eventType : '';
+  const allowedAdminAlerts = new Set<AdminAlertEventType>([
+    'signup_request_submitted',
+    'first_login_profile_completed',
+    'sales_contract_submitted',
+    'onboarding_completed',
+    'certificate_issued',
+    'proctoring_alert',
+  ]);
+
+  if (!allowedAdminAlerts.has(eventType as AdminAlertEventType)) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_EVENT_TYPE',
+      error: 'Unsupported admin alert event type.',
+    });
+    return;
+  }
+
+  const learnerEmail = authResult.user.email;
+  const learnerName = cleanSingleLine(
+    body.learnerName,
+    120,
+    learnerEmail.split('@')[0] || 'Learner',
+  );
+
+  let built: { subject: string; html: string };
+
+  switch (eventType as AdminAlertEventType) {
+    case 'signup_request_submitted': {
+      const note = cleanSingleLine(body.note, 300, 'None provided');
+      built = buildAdminAlertEmail({
+        eventType: 'signup_request_submitted',
+        learnerEmail,
+        learnerName,
+        subject: `[RAC Forge Admin] New Sales BDM Access Request — ${learnerEmail}`,
+        headline: 'New Sales BDM Signup Request Awaiting Review',
+        summary: `${learnerName} signed in and was automatically queued for Sales Team (BDM) access approval.`,
+        detailLines: [{ label: 'Applicant Note', value: note }],
+      });
+      break;
+    }
+    case 'first_login_profile_completed': {
+      built = buildAdminAlertEmail({
+        eventType: 'first_login_profile_completed',
+        learnerEmail,
+        learnerName,
+        subject: `[RAC Forge Admin] Identity & Agreement Profile Completed — ${learnerName}`,
+        headline: 'First-Login Identity & Agreement Details Submitted',
+        summary: `${learnerName} completed their mandatory first-login identity verification and contract preparation details.`,
+        detailLines: [
+          { label: 'Phone', value: cleanSingleLine(body.phone, 40, '—') },
+          { label: 'Country', value: cleanSingleLine(body.country, 80, '—') },
+          { label: 'National ID No.', value: cleanSingleLine(body.nationalIdNumber, 80, '—') },
+          { label: 'Address', value: cleanSingleLine(body.address, 500, '—') },
+          {
+            label: 'Preferred Payout Method',
+            value: cleanSingleLine(body.preferredPaymentMethod, 200, 'PayPal'),
+          },
+        ],
+      });
+      break;
+    }
+    case 'sales_contract_submitted': {
+      const refNo = cleanSingleLine(body.contractRefNo, 64, 'Pending');
+      built = buildAdminAlertEmail({
+        eventType: 'sales_contract_submitted',
+        learnerEmail,
+        learnerName,
+        subject: `[RAC Forge Admin] Signed Sales Contract Awaiting Approval — ${learnerName} (${refNo})`,
+        headline: 'Signed Sales Contractor Agreement Awaiting Approval',
+        summary: `${learnerName} digitally signed and submitted their Sales Contractor Agreement. Open Sales Contracts in the Admin Portal to inspect and approve for CRM login.`,
+        detailLines: [
+          { label: 'Contract Ref No.', value: refNo },
+          { label: 'Country / Jurisdiction', value: cleanSingleLine(body.countryName, 80, 'India') },
+          { label: 'Phone', value: cleanSingleLine(body.phone, 40, '—') },
+          { label: 'National ID No.', value: cleanSingleLine(body.nationalIdNumber, 80, '—') },
+          {
+            label: 'Payment Method',
+            value: cleanSingleLine(body.preferredPaymentMethod, 200, 'PayPal'),
+          },
+        ],
+      });
+      break;
+    }
+    case 'onboarding_completed': {
+      const trackLabel = cleanSingleLine(body.trackLabel, 80, 'Training Program');
+      built = buildAdminAlertEmail({
+        eventType: 'onboarding_completed',
+        learnerEmail,
+        learnerName,
+        subject: `[RAC Forge Admin] Onboarding Modules Completed — ${learnerName} (${trackLabel})`,
+        headline: 'Onboarding Training Modules Completed',
+        summary: `${learnerName} passed all Before-Onboarding videos and assessments for ${trackLabel}.`,
+        detailLines: [
+          { label: 'Training Track', value: trackLabel },
+          { label: 'Final Module', value: cleanSingleLine(body.videoTitle, 200, '—') },
+        ],
+      });
+      break;
+    }
+    case 'certificate_issued': {
+      const certLabel =
+        body.certificateType === 'preliminary'
+          ? 'Preliminary Training Certificate'
+          : 'Course Completion Certificate';
+      const certId = cleanSingleLine(body.certificateId, 64, 'RACF-CERT');
+      const roleTitle = cleanSingleLine(body.roleTitle, 120, '');
+      built = buildAdminAlertEmail({
+        eventType: 'certificate_issued',
+        learnerEmail,
+        learnerName,
+        subject: `[RAC Forge Admin] ${certLabel} Awarded — ${learnerName}`,
+        headline: `${certLabel} Automatically Issued`,
+        summary: `${learnerName} passed the qualifying module and automatically earned an official A4 certificate.`,
+        detailLines: [
+          { label: 'Certificate Type', value: certLabel },
+          { label: 'Role Designation', value: roleTitle },
+          { label: 'Certificate ID', value: certId },
+          { label: 'Issue Date', value: cleanSingleLine(body.issueDate, 64, '') },
+          { label: 'Module Completed', value: cleanSingleLine(body.videoTitle, 200, '') },
+        ],
+      });
+      break;
+    }
+    case 'proctoring_alert': {
+      const alertLabel = cleanSingleLine(body.alertLabel, 120, 'Assessment Integrity Event');
+      built = buildAdminAlertEmail({
+        eventType: 'proctoring_alert',
+        learnerEmail,
+        learnerName,
+        subject: `[RAC Forge Proctoring Alert] ${alertLabel} — ${learnerName}`,
+        headline: `Quiz Proctoring / Integrity Event: ${alertLabel}`,
+        summary: `An assessment integrity or webcam proctoring event was detected and logged for ${learnerName}.`,
+        detailLines: [
+          { label: 'Module', value: cleanSingleLine(body.videoTitle, 200, '—') },
+          { label: 'Event Detected', value: alertLabel },
+          { label: 'Details', value: cleanSingleLine(body.alertDetails, 300, '—') },
+        ],
+      });
+      break;
+    }
+  }
+
+  const adminRecipients = Array.from(BOOTSTRAP_ADMIN_EMAILS);
+  const results = await Promise.all(
+    adminRecipients.map((adminEmail) =>
+      postMailToRelay({
+        to_email: adminEmail,
+        to_name: 'RAC Forge Administrator',
+        subject: built.subject,
+        html_body: built.html,
+      }),
+    ),
+  );
+
+  const succeeded = results.filter((r) => r.ok).length;
+  if (succeeded === 0) {
+    const firstErr = results.find((r) => !r.ok);
+    res.status(firstErr && !firstErr.ok ? firstErr.status : 503).json({
+      ok: false,
+      code: firstErr && !firstErr.ok ? firstErr.code : 'RELAY_ERROR',
+      error: firstErr && !firstErr.ok ? firstErr.error : 'Unable to deliver admin alerts.',
+    });
+    return;
+  }
+
+  res.status(200).json({
+    ok: true,
+    sender: 'admin@racforge.com',
+    recipients: adminRecipients,
+    sentCount: succeeded,
+  });
+}
+
+function isPrivateOrRestrictedHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host === 'metadata.google.internal' ||
+    host === '169.254.169.254'
+  ) {
+    return true;
+  }
+  const parts = host.split('.').map((p) => Number(p));
+  if (parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = parts;
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+function validateSafeWebhookUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl.trim());
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('RACFORGE_CRM_WEBHOOK_URL must start with https:// or http://.');
+  }
+  if (isPrivateOrRestrictedHost(parsed.hostname)) {
+    throw new Error('RACFORGE_CRM_WEBHOOK_URL points to a restricted private or loopback host.');
+  }
+  return parsed.toString();
+}
+
+/**
+ * Forwards verified learner KYC profiles, certificates, team windows, and contract statuses
+ * to the separate CRM portal webhook (RACFORGE_CRM_WEBHOOK_URL) with X-Racforge-Sync-Secret.
+ */
+async function handleCrmSyncEvent(req: Request, res: Response): Promise<void> {
+  const authResult = await authenticateBearerRequest(
+    req,
+    res,
+    'Authentication is required to sync training records with CRM.',
+  );
+  if (!authResult) return;
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const eventType = typeof body.eventType === 'string' ? body.eventType : '';
+  const allowedSyncEvents = new Set<CrmSyncEventType>([
+    'first_login_profile_completed',
+    'team_access_updated',
+    'certificate_issued',
+    'sales_contract_updated',
+    'onboarding_completed',
+    'full_sync',
+  ]);
+
+  if (!allowedSyncEvents.has(eventType as CrmSyncEventType)) {
+    res.status(400).json({ ok: false, code: 'INVALID_EVENT_TYPE', error: 'Unsupported CRM sync event.' });
+    return;
+  }
+
+  const targetEmail = cleanSingleLine(body.email, 254, '').toLowerCase();
+  const isSelfLearnerEvent =
+    eventType === 'first_login_profile_completed' ||
+    eventType === 'certificate_issued' ||
+    eventType === 'onboarding_completed' ||
+    (eventType === 'sales_contract_updated' && body.contractStatus === 'submitted');
+
+  if (isSelfLearnerEvent && targetEmail === authResult.user.email) {
+    // Caller is syncing their own verified learner record
+  } else {
+    try {
+      const isAdmin = await isVerifiedPortalAdmin(authResult.user.email, authResult.idToken);
+      if (!isAdmin) {
+        res.status(403).json({
+          ok: false,
+          code: 'FORBIDDEN',
+          error: 'Only administrators can sync another user record with CRM.',
+        });
+        return;
+      }
+    } catch {
+      res.status(503).json({ ok: false, code: 'ADMIN_CHECK_FAILED', error: 'Admin verification failed.' });
+      return;
+    }
+  }
+
+  const webhookRaw = (process.env.RACFORGE_CRM_WEBHOOK_URL ?? '').trim();
+  if (!webhookRaw) {
+    res.status(200).json({
+      ok: true,
+      skipped: true,
+      code: 'CRM_WEBHOOK_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  let webhookUrl: string;
+  try {
+    webhookUrl = validateSafeWebhookUrl(webhookRaw);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      code: 'INVALID_CRM_WEBHOOK_URL',
+      error: err instanceof Error ? err.message : 'Invalid CRM webhook URL.',
+    });
+    return;
+  }
+
+  const syncSecret = (process.env.RACFORGE_SYNC_SECRET ?? '').trim();
+  const sanitizedPayload: Record<string, unknown> = {
+    sourcePortal: 'TRAINING',
+    eventType,
+    email: targetEmail || authResult.user.email,
+    syncedAt: new Date().toISOString(),
+  };
+
+  const stringFields = [
+    'fullName',
+    'phone',
+    'country',
+    'address',
+    'nationalIdNumber',
+    'preferredPaymentMethod',
+    'contractStatus',
+    'contractRefNo',
+    'certificateType',
+    'certificateId',
+    'roleTitle',
+    'issueDate',
+    'trackLabel',
+  ] as const;
+  for (const field of stringFields) {
+    if (typeof body[field] === 'string' && body[field].trim()) {
+      sanitizedPayload[field] = cleanSingleLine(body[field], 500, '');
+    }
+  }
+  for (const boolField of ['operationsAccess', 'salesAccess', 'customAccess'] as const) {
+    if (typeof body[boolField] === 'boolean') {
+      sanitizedPayload[boolField] = body[boolField];
+    }
+  }
+
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (syncSecret) {
+      headers['X-Racforge-Sync-Secret'] = syncSecret;
+    }
+    const webhookRes = await fetch(webhookUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(sanitizedPayload),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!webhookRes.ok) {
+      res.status(502).json({
+        ok: false,
+        code: 'CRM_WEBHOOK_ERROR',
+        error: `CRM webhook returned HTTP ${webhookRes.status}.`,
+      });
+      return;
+    }
+    res.status(200).json({ ok: true, synced: true });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      code: 'CRM_WEBHOOK_UNREACHABLE',
+      error: err instanceof Error ? err.message : 'Could not reach CRM webhook.',
+    });
+  }
 }
 
 interface VideoStreamTicketEntry {
@@ -944,6 +1394,14 @@ async function startServer(): Promise<void> {
 
   app.post('/api/mail/learner-event', (req, res) => {
     void handleLearnerMailEvent(req, res);
+  });
+
+  app.post('/api/mail/admin-alert', (req, res) => {
+    void handleAdminAlertEmail(req, res);
+  });
+
+  app.post('/api/crm/sync-event', (req, res) => {
+    void handleCrmSyncEvent(req, res);
   });
 
   app.post('/api/video/stream-token', (req, res) => {

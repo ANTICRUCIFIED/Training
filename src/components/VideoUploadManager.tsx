@@ -13,7 +13,6 @@ import {
   MessageSquareText,
   Plus,
   Search,
-  Share2,
   Trash2,
   Upload,
   Users,
@@ -21,13 +20,12 @@ import {
 } from 'lucide-react';
 import { ensureDriveAccessToken, getCachedDriveAccessToken } from '../firebase';
 import {
-  checkDriveFileAccess,
+  autoShareDriveFileSilently,
   collectAuthorizedEmailsForVideo,
-  shareDriveFileWithAudience,
 } from '../services/driveFileService';
+import { sendNewModuleAssignedEmail } from '../services/mailNotificationService';
 import { openGoogleDriveVideoPicker } from '../utils/googlePicker';
 import { CertificatePreviewModal } from './CertificatePreviewModal';
-import { DriveShareConfirmModal, type DriveShareModalTargetVideo } from './DriveShareConfirmModal';
 import {
   createTrainingVideo,
   deleteTrainingVideo,
@@ -191,13 +189,6 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   const [showPreviewEmbed, setShowPreviewEmbed] = useState(false);
   const [certPreviewOpen, setCertPreviewOpen] = useState(false);
   const [pickingDriveVideo, setPickingDriveVideo] = useState(false);
-  const [driveShareModal, setDriveShareModal] = useState<{
-    video: DriveShareModalTargetVideo;
-    emails: string[];
-    needsPickerNotice: boolean;
-    errorText: string | null;
-  } | null>(null);
-  const [sharingDrive, setSharingDrive] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formMessage, setFormMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
@@ -570,150 +561,6 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     }
   };
 
-  const handleOpenShareModal = async (
-    targetVideo: DriveShareModalTargetVideo,
-    emails: string[],
-  ) => {
-    let needsPickerNotice = false;
-    const existingToken = getCachedDriveAccessToken();
-    if (existingToken) {
-      const check = await checkDriveFileAccess(targetVideo.driveFileId, existingToken);
-      if (!check.accessible && check.needsPicker) {
-        needsPickerNotice = true;
-      }
-    }
-    setDriveShareModal({
-      video: targetVideo,
-      emails,
-      needsPickerNotice,
-      errorText: null,
-    });
-  };
-
-  const handleConfirmDriveShare = async ({
-    makeLinkViewable,
-  }: {
-    makeLinkViewable: boolean;
-  }) => {
-    if (!driveShareModal) return;
-    setSharingDrive(true);
-    setDriveShareModal((prev) => (prev ? { ...prev, errorText: null } : null));
-    try {
-      const token = await ensureDriveAccessToken();
-      const result = await shareDriveFileWithAudience({
-        fileId: driveShareModal.video.driveFileId,
-        emails: driveShareModal.emails,
-        makeLinkViewable,
-        accessToken: token,
-      });
-
-      if (result.needsPicker) {
-        setDriveShareModal((prev) =>
-          prev
-            ? {
-                ...prev,
-                needsPickerNotice: true,
-                errorText: result.errors[0] ?? null,
-              }
-            : null,
-        );
-        return;
-      }
-
-      if (result.errors.length > 0 && result.emailsAdded === 0 && !result.linkShared) {
-        setDriveShareModal((prev) =>
-          prev ? { ...prev, errorText: result.errors.join(' · ') } : null,
-        );
-        return;
-      }
-
-      const parts: string[] = [];
-      if (result.emailsAdded > 0) {
-        parts.push(`shared with ${result.emailsAdded} learner(s)`);
-      }
-      if (result.linkShared) {
-        parts.push('portal autoplay link enabled');
-      }
-      setFormMessage({
-        type: 'success',
-        text: `Updated Google Drive access for "${driveShareModal.video.title}" (${parts.join(', ') || 'already up to date'}).`,
-      });
-      setDriveShareModal(null);
-    } catch (err) {
-      setDriveShareModal((prev) =>
-        prev
-          ? {
-              ...prev,
-              errorText:
-                err instanceof Error ? err.message : 'Unable to share Google Drive file access.',
-            }
-          : null,
-      );
-    } finally {
-      setSharingDrive(false);
-    }
-  };
-
-  const handlePickToAuthorizeModal = async () => {
-    if (!driveShareModal) return;
-    setSharingDrive(true);
-    try {
-      const token = await ensureDriveAccessToken();
-      const picked = await openGoogleDriveVideoPicker(token);
-      if (picked) {
-        const updatedVideo: DriveShareModalTargetVideo = {
-          ...driveShareModal.video,
-          driveFileId: picked.fileId,
-        };
-        if (driveShareModal.video.id) {
-          const existing = videos.find((v) => v.id === driveShareModal.video.id);
-          if (existing) {
-            await updateTrainingVideo(existing.id, {
-              title: existing.title,
-              description: existing.description,
-              driveUrl: picked.url,
-              driveFileId: picked.fileId,
-              audiences: existing.audiences,
-              trackOrders: existing.trackOrders,
-              onboardingStage: existing.onboardingStage,
-              customEmails: existing.customEmails,
-              pdfResources: existing.pdfResources,
-              completionPopupTitle: existing.completionPopupTitle,
-              completionPopupText: existing.completionPopupText,
-              completionPopupTrigger: existing.completionPopupTrigger,
-              certificateTrigger: existing.certificateTrigger,
-              certificateCourseTitle: existing.certificateCourseTitle,
-              passingScore: existing.passingScore,
-              questions: existing.questions,
-            });
-          }
-        }
-        setDriveShareModal((prev) =>
-          prev
-            ? {
-                ...prev,
-                video: updatedVideo,
-                needsPickerNotice: false,
-                errorText: null,
-              }
-            : null,
-        );
-      }
-    } catch (err) {
-      setDriveShareModal((prev) =>
-        prev
-          ? {
-              ...prev,
-              errorText:
-                err instanceof Error ? err.message : 'Unable to authorize video with Picker.',
-            }
-          : null,
-      );
-    } finally {
-      setSharingDrive(false);
-    }
-  };
-
   const executeSave = async (
     payload: SaveVideoInput,
     shiftClashes?: OrderClash[],
@@ -725,6 +572,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
         await shiftConflictingVideosDown(videos, payload.onboardingStage, shiftClashes, editingId);
       }
 
+      const wasNewVideo = !editingId;
       if (editingId) {
         await updateTrainingVideo(editingId, payload);
         setFormMessage({
@@ -743,10 +591,26 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
         teamAccessList,
       );
       resetForm();
-      void handleOpenShareModal(
-        { id: editingId ?? undefined, title: payload.title, driveFileId: payload.driveFileId },
-        targetEmails,
-      );
+
+      if (targetEmails.length > 0) {
+        void autoShareDriveFileSilently({
+          fileId: payload.driveFileId,
+          emails: targetEmails,
+          accessToken: getCachedDriveAccessToken(),
+        });
+        if (wasNewVideo) {
+          void Promise.allSettled(
+            targetEmails.map((email) =>
+              sendNewModuleAssignedEmail({
+                toEmail: email,
+                videoTitle: payload.title,
+                stageLabel: formatStageLabel(payload.onboardingStage),
+                passingScore: payload.passingScore,
+              }),
+            ),
+          );
+        }
+      }
     } catch (err) {
       setFormMessage({
         type: 'error',
@@ -965,7 +829,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
               <p className="text-xs text-slate-500 mt-1">
                 {driveUrl.trim()
                   ? extractedDriveId
-                    ? `Detected Drive File ID: ${extractedDriveId} · Select via "Pick from Google Drive" (or click Share Drive after saving) to automatically grant Viewer access to assigned team members.`
+                    ? `Detected Drive File ID: ${extractedDriveId} · Drive Viewer access and email notifications are managed automatically for assigned team members.`
                     : 'Waiting for a valid Google Drive /file/d/{id} or ?id={id} link'
                   : 'Click "Pick from Google Drive" to select a video with per-file access, or paste any Google Drive sharing link.'}
               </p>
@@ -1880,23 +1744,6 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() =>
-                              void handleOpenShareModal(
-                                {
-                                  id: video.id,
-                                  title: video.title,
-                                  driveFileId: video.driveFileId,
-                                },
-                                collectAuthorizedEmailsForVideo(video, teamAccessList),
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#0D2C45] bg-teal-50/70 hover:bg-teal-100 rounded-md cursor-pointer"
-                          >
-                            <Share2 className="w-3.5 h-3.5 text-[#1F6E82]" />
-                            <span>Share Drive</span>
-                          </button>
-                          <button
-                            type="button"
                             onClick={() => handleLoadEdit(video)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
                           >
@@ -2017,20 +1864,6 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           </div>
         </div>
       )}
-
-      <DriveShareConfirmModal
-        isOpen={Boolean(driveShareModal)}
-        title="Share Google Drive Access for Video"
-        subtitle="Grant Viewer access on this training video file to the assigned team emails so learners can play it automatically inside the portal."
-        videos={driveShareModal ? [driveShareModal.video] : []}
-        emails={driveShareModal?.emails ?? []}
-        busy={sharingDrive}
-        needsPickerNotice={driveShareModal?.needsPickerNotice ?? false}
-        errorText={driveShareModal?.errorText ?? null}
-        onPickVideoInDrive={() => void handlePickToAuthorizeModal()}
-        onConfirm={(opts) => void handleConfirmDriveShare(opts)}
-        onCancel={() => !sharingDrive && setDriveShareModal(null)}
-      />
 
       <CertificatePreviewModal
         isOpen={certPreviewOpen}

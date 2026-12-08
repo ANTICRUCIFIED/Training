@@ -153,6 +153,12 @@
           "maxLength": 254,
           "pattern": "^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$"
         },
+        "preferredPaymentMethod": {
+          "type": "string",
+          "description": "Optional preferred payout method or PayPal ID collected at first login for contractor agreement preparation.",
+          "minLength": 0,
+          "maxLength": 200
+        },
         "onboardingProfileCompletedAt": {
           "type": "string",
           "format": "date-time",

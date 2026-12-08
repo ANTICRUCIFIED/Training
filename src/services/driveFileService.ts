@@ -194,7 +194,6 @@ async function createDrivePermission(params: {
 
 /**
  * Grants Viewer (`reader`) permissions on a single Google Drive file using `drive.file`.
- * Must ONLY be called after the user explicitly confirms via DriveShareConfirmModal.
  */
 export async function shareDriveFileWithAudience(params: {
   fileId: string;
@@ -281,4 +280,51 @@ export async function shareDriveFileWithAudience(params: {
     needsPicker: false,
     errors,
   };
+}
+
+/**
+ * Automatically shares a Google Drive file in the background when an active
+ * drive.file access token exists in memory. Never triggers UI prompts or blocks flows.
+ */
+export async function autoShareDriveFileSilently(params: {
+  fileId: string;
+  emails: string[];
+  accessToken: string | null | undefined;
+}): Promise<ShareDriveAudienceResult | null> {
+  const { fileId, emails, accessToken } = params;
+  if (!fileId || !accessToken) return null;
+  try {
+    return await shareDriveFileWithAudience({
+      fileId,
+      emails,
+      makeLinkViewable: true,
+      accessToken,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Automatically grants Viewer access across all track videos in the background
+ * when team members are granted, approved, or invited. Never opens modals or blocks UI.
+ */
+export async function autoShareDriveTrackSilently(params: {
+  videos: Pick<TrainingVideo, 'driveFileId'>[];
+  emails: string[];
+  accessToken: string | null | undefined;
+}): Promise<void> {
+  const { videos, emails, accessToken } = params;
+  if (!accessToken || videos.length === 0 || emails.length === 0) return;
+
+  const seenFileIds = new Set<string>();
+  for (const vid of videos) {
+    if (!vid.driveFileId || seenFileIds.has(vid.driveFileId)) continue;
+    seenFileIds.add(vid.driveFileId);
+    await autoShareDriveFileSilently({
+      fileId: vid.driveFileId,
+      emails,
+      accessToken,
+    });
+  }
 }
