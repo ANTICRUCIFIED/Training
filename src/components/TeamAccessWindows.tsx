@@ -658,9 +658,10 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
             <p className="text-xs text-slate-500 mt-0.5">
               Enter candidate email address(es) below — no manual message needed. The portal
               automatically emails an official invitation from{' '}
-              <span className="font-mono text-slate-700">admin@racforge.com</span> thanking them
-              for applying as an Independent Business Development Manager (BDM), confirming it is a
-              100% commission-based role, and inviting ready candidates to join the training module.
+              <span className="font-mono text-slate-700">admin@racforge.com</span> briefing them on
+              the 100% commission-based BDM role, the step-by-step trainee journey (portal login,
+              modules, Preliminary Certificate &amp; Google Business Profile, CRM + official email
+              credentials), and mandatory guidelines.
             </p>
           </div>
           <span className="font-mono text-xs text-slate-500 whitespace-nowrap shrink-0">
@@ -682,12 +683,22 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
             />
           </div>
 
-          <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
-            <span className="font-semibold text-slate-800">Automated Email Copy:</span>{' '}
-            &ldquo;Thank you for applying for the Independent Business Development Manager (BDM)
-            role at RAC Forge Pvt. Ltd. Please note this is a 100% commission-based position where
-            earnings are generated strictly from closed sales. If you are ready to work in this
-            setting, join our training module at https://training.racforge.com.&rdquo;
+          <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed space-y-1.5">
+            <p className="font-semibold text-slate-800">
+              Automated Email Summary (Sent Automatically with Branded Layout):
+            </p>
+            <ul className="list-disc pl-4 space-y-1">
+              <li>
+                <strong>Nature of Work:</strong> Briefs the candidate that Independent BDM is a 100%
+                commission-based engagement with no fixed salary — proceed only if they agree.
+              </li>
+              <li>
+                <strong>Trainee Journey:</strong> Visit <span className="font-mono">https://training.racforge.com</span> &rarr; click <em>Sign in with Google</em> &rarr; complete modules &amp; questionnaires &rarr; create a Google Business Profile (name of their choice) upon earning the Preliminary Certificate &rarr; receive RAC Forge CRM access and official email credentials after completing onboarding videos &amp; contract approval.
+              </li>
+              <li>
+                <strong>Mandatory Guidelines:</strong> Be punctual with all Before &amp; After Onboarding modules (24h window), attend all invited meetings, and set a Gmail filter (<span className="font-mono">@racforge.com</span> &rarr; Never send to Spam) so RAC Forge emails never land in Spam.
+              </li>
+            </ul>
           </div>
 
           {inviteFeedback && (

@@ -174,44 +174,82 @@ export function buildPortalInvitationEmail(params: {
   const safePortal = escapeHtml(TRAINING_PORTAL_URL);
 
   const bodyHtml = `
-    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Invitation: Independent Business Development Manager (BDM) Onboarding</h1>
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Invitation &amp; Trainee Journey: Independent Business Development Manager (BDM)</h1>
     <p style="margin:0 0 14px;">Hello,</p>
     <p style="margin:0 0 14px;">
-      Thank you for applying for the <strong>Independent Business Development Manager (BDM)</strong> role at <strong>RAC Forge Pvt. Ltd.</strong>
+      Thank you for applying for the <strong>Independent Business Development Manager (BDM)</strong> role at <strong>RAC Forge Pvt. Ltd.</strong> Before starting, please carefully review the nature of work, your step-by-step onboarding journey, and the mandatory guidelines below.
     </p>
+
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#fffbeb;border:1px solid #fde68a;border-radius:8px;">
       <tr>
         <td style="padding:16px 18px;color:#78350f;">
-          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#b45309;margin-bottom:6px;">Please Confirm — 100% Commission-Based Role</div>
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#b45309;margin-bottom:6px;">Nature of Work — 100% Commission-Based Engagement</div>
           <div style="font-size:13px;line-height:1.6;">
-            We believe you are aware that this is a <strong>completely commission-based independent engagement</strong>, where earnings are generated strictly upon successfully closing verified sales. If you are confident and ready to work and succeed in this performance-driven setting, please feel free to join our onboarding training module below.
+            This is a <strong>completely commission-based independent business development role</strong> with no fixed salary or retainer &mdash; your earnings are generated strictly from verified sales you close for <strong>RAC Forge Pvt. Ltd.</strong> If you agree with these terms and are confident in working and succeeding in a performance-driven setting, please proceed with the training journey below.
           </div>
         </td>
       </tr>
     </table>
+
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
       <tr>
         <td style="padding:16px 18px;">
-          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#64748b;margin-bottom:4px;">Invited Email Address</div>
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#64748b;margin-bottom:4px;">Pre-Approved Login Email</div>
           <div style="font-size:14px;font-weight:700;color:#0f172a;font-family:Courier,monospace;margin-bottom:12px;">${safeEmail}</div>
           <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#64748b;margin-bottom:4px;">Training Portal URL</div>
           <div><a href="${safePortal}" style="color:#2563eb;font-weight:700;text-decoration:underline;">${safePortal}</a></div>
         </td>
       </tr>
     </table>
+
     <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#2563eb;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Join BDM Training Module</a>
+      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Visit training.racforge.com &amp; Sign In with Google</a>
     </div>
-    <h2 style="margin:18px 0 8px;font-size:15px;color:#0f172a;">How to Get Started</h2>
-    <ol style="margin:0;padding-left:20px;color:#334155;">
-      <li style="margin-bottom:6px;">Open <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;">${safePortal}</a> and review the Terms of Service &amp; Privacy Policy.</li>
-      <li style="margin-bottom:6px;">Sign in with Google using <strong>${safeEmail}</strong> &mdash; your email is already <strong>pre-approved</strong> for our Sales Training track.</li>
-      <li style="margin-bottom:6px;">Complete your first-login agreement preparation details to enter your training videos and assessment immediately.</li>
+
+    <h2 style="margin:20px 0 10px;font-size:15px;color:#0f172a;">Your Precise Trainee Journey at RAC Forge Pvt. Ltd.</h2>
+    <ol style="margin:0 0 18px;padding-left:20px;color:#334155;font-size:13px;line-height:1.65;">
+      <li style="margin-bottom:8px;">
+        <strong>Visit Portal &amp; Sign In with Google:</strong> Go to <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;font-weight:600;">${safePortal}</a> and click <strong>&ldquo;Sign in with Google&rdquo;</strong> using <strong>${safeEmail}</strong> (already pre-approved for the Sales BDM track). On first login, enter your legal identity and payout particulars.
+      </li>
+      <li style="margin-bottom:8px;">
+        <strong>Complete Training Modules &amp; Questionnaires:</strong> Watch each assigned <strong>Before-Onboarding</strong> training video in order and pass its proctored questionnaire to unlock the next module.
+      </li>
+      <li style="margin-bottom:8px;">
+        <strong>Earn Preliminary Certificate &amp; Create Your Google Business Profile:</strong> Upon passing the preliminary onboarding assessment, you will receive your <strong>Preliminary Training Certificate</strong>. Once received, you must <strong>create a Google Business Profile</strong> (you may choose any Google Business Profile name as per your wish).
+      </li>
+      <li style="margin-bottom:8px;">
+        <strong>Complete Onboarding, Sign Contractor Agreement &amp; Receive CRM + Email Access:</strong> After completing your onboarding videos and receiving approval on your Sales Contractor Agreement, you will be granted access to the <strong>RAC Forge CRM</strong>, provided with your <strong>official RAC Forge email credentials</strong>, and proceed into After-Onboarding modules toward your <strong>Course Completion Certificate</strong>.
+      </li>
     </ol>
+
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;color:#0c4a6e;">
+          <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#0369a1;margin-bottom:8px;">Mandatory Trainee &amp; BDM Guidelines</div>
+          <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.65;color:#1e293b;">
+            <li style="margin-bottom:6px;">
+              <strong>Be Punctual With All Modules:</strong> Complete every unlocked and newly added module (both <strong>Before Onboarding</strong> and <strong>After Onboarding</strong>) on time within the active <strong>24-hour completion window</strong>.
+            </li>
+            <li style="margin-bottom:6px;">
+              <strong>Google Business Profile After Preliminary Certificate:</strong> As soon as your Preliminary Certificate is issued, create your Google Business Profile using a business profile name of your choice.
+            </li>
+            <li style="margin-bottom:6px;">
+              <strong>Mandatory Meeting Attendance:</strong> You are required to join <strong>all meetings</strong> for which you receive an invitation.
+            </li>
+            <li>
+              <strong>Whitelist RAC Forge Emails in Gmail (Required):</strong> Apply a Gmail filter right away so no email from <strong>RAC Forge Pvt. Ltd.</strong> ever lands in your Spam folder:
+              <div style="margin-top:6px;padding:10px 12px;background-color:#ffffff;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;color:#334155;">
+                <strong>Gmail Filter Steps:</strong> Open Gmail on desktop &rarr; click <strong>Settings (gear icon)</strong> &rarr; <strong>See all settings</strong> &rarr; <strong>Filters and Blocked Addresses</strong> &rarr; <strong>Create a new filter</strong> &rarr; enter <strong><span style="font-family:Courier,monospace;">@racforge.com</span></strong> in the <em>From</em> field &rarr; click <strong>Create filter</strong> &rarr; check <strong>&ldquo;Never send it to Spam&rdquo;</strong> &rarr; click <strong>Create filter</strong>. (You may also search Google for <em>&ldquo;Gmail create filter never send it to spam&rdquo;</em> if your view differs.)
+              </div>
+            </li>
+          </ul>
+        </td>
+      </tr>
+    </table>
   `;
 
   return {
-    subject: 'Thank You for Applying — Independent Business Development Manager Training Invitation (RAC Forge Pvt. Ltd.)',
+    subject: 'Invitation & Trainee Journey — Independent Business Development Manager (RAC Forge Pvt. Ltd.)',
     html: wrapBrandedEmail({
       bodyHtml,
       portalLabel: 'TRAINING ACADEMY',
@@ -272,9 +310,47 @@ export function buildTraineeWelcomeEmail(params: {
   const safeTeamLabel = escapeHtml(params.teamLabel);
   const safePortal = escapeHtml(TRAINING_PORTAL_URL);
 
-  const trackStep = params.isSalesTeam
-    ? '<li style="margin-bottom:6px;"><strong>Complete Preliminary Training &amp; Sales Agreement:</strong> Watch each training video in sequence, pass its questionnaire, and complete your Sales Contractor Agreement once invited to unlock full post-onboarding modules.</li>'
-    : '<li style="margin-bottom:6px;"><strong>Complete Assigned Modules &amp; Assessments:</strong> Watch each assigned training video in sequence and pass its knowledge questionnaire to unlock the next module.</li>';
+  const salesNatureNotice = params.isSalesTeam
+    ? `
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#fffbeb;border:1px solid #fde68a;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;color:#78350f;">
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#b45309;margin-bottom:6px;">Nature of Work — 100% Commission-Based BDM Role</div>
+          <div style="font-size:13px;line-height:1.6;">
+            Please ensure you understand and agree that the <strong>Independent Business Development Manager (BDM)</strong> role is <strong>completely commission-based</strong>, with earnings generated strictly from verified sales you close.
+          </div>
+        </td>
+      </tr>
+    </table>`
+    : '';
+
+  const salesJourneyAndRules = params.isSalesTeam
+    ? `
+    <ol style="margin:0 0 18px;padding-left:20px;color:#334155;font-size:13px;line-height:1.65;">
+      <li style="margin-bottom:8px;"><strong>Visit &amp; Sign In with Google:</strong> Open <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;">${safePortal}</a>, click <strong>Sign in with Google</strong> using <strong>${safeEmail}</strong>, and submit your first-login profile details.</li>
+      <li style="margin-bottom:8px;"><strong>Complete Modules &amp; Questionnaires:</strong> Watch each training module in sequence and pass its proctored questionnaire within <strong>24 hours</strong> of unlock.</li>
+      <li style="margin-bottom:8px;"><strong>Preliminary Certificate &amp; Google Business Profile:</strong> Once you earn your <strong>Preliminary Training Certificate</strong>, create a <strong>Google Business Profile</strong> (you can choose the business profile name as per your wish).</li>
+      <li style="margin-bottom:8px;"><strong>Contractor Agreement, CRM &amp; Email Credentials:</strong> After completing the onboarding videos and getting your Sales Contractor Agreement approved, you will receive access to the <strong>RAC Forge CRM</strong> along with your <strong>official RAC Forge email credentials</strong>, followed by After-Onboarding modules.</li>
+    </ol>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;">
+      <tr>
+        <td style="padding:15px 18px;color:#1e293b;font-size:13px;line-height:1.6;">
+          <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:#0369a1;margin-bottom:6px;">Key Guidelines</div>
+          <ul style="margin:0;padding-left:18px;">
+            <li style="margin-bottom:5px;">Stay punctual in completing all newly added modules (both Before and After Onboarding).</li>
+            <li style="margin-bottom:5px;">Join every meeting to which you are invited.</li>
+            <li>Set a Gmail filter (<em>Settings &rarr; See all settings &rarr; Filters and Blocked Addresses &rarr; Create a new filter &rarr; From: <span style="font-family:Courier,monospace;">@racforge.com</span> &rarr; Never send it to Spam</em>) so no email from <strong>RAC Forge Pvt. Ltd.</strong> lands in Spam. (Search Google for Gmail filter steps if needed.)</li>
+          </ul>
+        </td>
+      </tr>
+    </table>`
+    : `
+    <ol style="margin:0;padding-left:20px;color:#334155;">
+      <li style="margin-bottom:6px;"><strong>Sign in with Google:</strong> Visit <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;">${safePortal}</a> using <strong>${safeEmail}</strong>.</li>
+      <li style="margin-bottom:6px;"><strong>Submit Your First-Login Profile:</strong> Enter your full legal name, reachable phone number, country, and contact email.</li>
+      <li style="margin-bottom:6px;"><strong>Complete Assigned Modules &amp; Assessments:</strong> Watch each assigned training video in sequence and pass its knowledge questionnaire to unlock the next module.</li>
+      <li><strong>24-Hour Per-Video Window:</strong> Complete each unlocked video and its questionnaire within <strong>24 hours</strong> of access approval or finishing the previous module to stay in good standing.</li>
+    </ol>`;
 
   const bodyHtml = `
     <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Your Training Portal Access Is Approved</h1>
@@ -282,6 +358,7 @@ export function buildTraineeWelcomeEmail(params: {
     <p style="margin:0 0 14px;">
       Welcome to <strong>RAC Forge Pvt. Ltd.</strong>! Your access to the <strong>RAC Forge Training Academy</strong> has been approved for the <strong>${safeTeamLabel}</strong> track.
     </p>
+    ${salesNatureNotice}
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
       <tr>
         <td style="padding:16px 18px;">
@@ -293,15 +370,10 @@ export function buildTraineeWelcomeEmail(params: {
       </tr>
     </table>
     <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#0f172a;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Sign In &amp; Start Training</a>
+      <a href="${safePortal}" style="display:inline-block;background-color:#0f172a;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Visit training.racforge.com &amp; Sign In with Google</a>
     </div>
-    <h2 style="margin:18px 0 8px;font-size:15px;color:#0f172a;">Your Onboarding Steps</h2>
-    <ol style="margin:0;padding-left:20px;color:#334155;">
-      <li style="margin-bottom:6px;"><strong>Sign in with Google:</strong> Visit <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;">${safePortal}</a> using <strong>${safeEmail}</strong>.</li>
-      <li style="margin-bottom:6px;"><strong>Submit Your First-Login Profile:</strong> Enter your full legal name, reachable phone number, country, and contact email.</li>
-      ${trackStep}
-      <li><strong>24-Hour Per-Video Window:</strong> Complete each unlocked video and its questionnaire within <strong>24 hours</strong> of access approval or finishing the previous module to stay in good standing.</li>
-    </ol>
+    <h2 style="margin:18px 0 8px;font-size:15px;color:#0f172a;">Your Onboarding Journey</h2>
+    ${salesJourneyAndRules}
   `;
 
   return {
