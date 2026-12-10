@@ -448,16 +448,79 @@ export async function downloadTrainingCertificatePdf(
 export async function openPrintableTrainingCertificatePdf(
   params: CertificatePdfParams,
 ): Promise<void> {
-  const { doc } = await buildCertificatePdfDoc(params);
-  doc.autoPrint();
-  const blobUrl = URL.createObjectURL(doc.output('blob'));
-  const printWindow = window.open(blobUrl, '_blank', 'noopener');
-  if (!printWindow) {
-    // Popup blocker fallback: download A4 landscape PDF directly
-    const safeName =
-      (params.recipientName || 'Trainee')
-        .replace(/[^a-zA-Z0-9]+/g, '_')
-        .replace(/^_|_$/g, '') || 'Trainee';
-    doc.save(`RACForge_Certificate_${safeName}.pdf`);
+  const { doc, fileSlug, safeRecipient } = await buildCertificatePdfDoc(params);
+  const safeName =
+    safeRecipient
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 40) || 'Trainee';
+
+  const triggerDownloadFallback = () => {
+    doc.save(`RACForge_${fileSlug}_${safeName}.pdf`);
+  };
+
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    triggerDownloadFallback();
+    return;
   }
+
+  // Mobile browsers (iOS Safari / Android Chrome) often cannot print embedded PDF iframes reliably;
+  // direct A4 landscape PDF download lets mobile learners open/print natively from Files/Share.
+  const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test(
+    window.navigator?.userAgent || '',
+  );
+  if (isMobileBrowser) {
+    triggerDownloadFallback();
+    return;
+  }
+
+  const blob = doc.output('blob');
+  const blobUrl = URL.createObjectURL(blob);
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '1px';
+  iframe.style.height = '1px';
+  iframe.style.border = '0';
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
+  iframe.setAttribute('aria-hidden', 'true');
+
+  let cleanedUp = false;
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    try {
+      iframe.remove();
+    } catch {
+      // ignore DOM removal error
+    }
+    URL.revokeObjectURL(blobUrl);
+  };
+
+  iframe.onload = () => {
+    try {
+      const win = iframe.contentWindow;
+      if (!win) {
+        cleanup();
+        triggerDownloadFallback();
+        return;
+      }
+      win.focus();
+      win.print();
+      window.setTimeout(cleanup, 60000);
+    } catch {
+      cleanup();
+      triggerDownloadFallback();
+    }
+  };
+
+  iframe.onerror = () => {
+    cleanup();
+    triggerDownloadFallback();
+  };
+
+  iframe.src = blobUrl;
+  document.body.appendChild(iframe);
 }

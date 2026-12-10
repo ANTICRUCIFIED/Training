@@ -35,130 +35,133 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const DEFAULT_SOCIALS: Required<SocialLinksConfig> = {
+  website: 'https://www.racforge.com',
+  linkedin: 'https://www.linkedin.com/company/racforge',
+  youtube: '',
+  instagram: '',
+  x: '',
+};
+
+/**
+ * Wraps email body content in a complete, self-contained RAC Forge Pvt. Ltd.
+ * branded HTML email document (<!DOCTYPE html> with logo header, content card,
+ * sign-off, and official dark footer). Because mail.racforge.com automatically
+ * detects branded third-party HTML emails and suppresses its own wrapper, this
+ * guarantees single-layer RAC Forge branding across every notification.
+ */
 export function wrapBrandedEmail({
   bodyHtml,
-  portalLabel = 'RAC FORGE',
+  portalLabel = 'TRAINING ACADEMY',
   signOffName = 'RAC Forge Operations Desk',
   signOffDesignation = 'Global Medical Device Regulatory & Compliance',
-  socials = {
-    website: 'https://racforge.com',
-    linkedin: 'https://www.linkedin.com/company/racforge',
-    youtube: 'https://www.youtube.com/@racforge',
-    instagram: 'https://www.instagram.com/racforge',
-    x: 'https://x.com/racforge',
-  },
+  socials,
 }: BrandedEmailOptions): string {
-  const socialItems: { label: string; url: string }[] = [
-    ...(socials.website ? [{ label: 'Website', url: socials.website }] : []),
-    ...(socials.linkedin ? [{ label: 'LinkedIn', url: socials.linkedin }] : []),
-    ...(socials.youtube ? [{ label: 'YouTube', url: socials.youtube }] : []),
-    ...(socials.instagram ? [{ label: 'Instagram', url: socials.instagram }] : []),
-    ...(socials.x ? [{ label: 'X (Twitter)', url: socials.x }] : []),
-  ];
-
-  const socialLinksHtml = socialItems
-    .map(
-      (item, idx) =>
-        `<a href="${item.url}" target="_blank" style="color:#93c5fd;text-decoration:none;font-weight:600;font-size:12px;">${item.label}</a>${
-          idx < socialItems.length - 1
-            ? `<span style="color:#475569;padding:0 8px;">|</span>`
-            : ''
-        }`,
-    )
-    .join('');
-
+  const safePortalLabel = escapeHtml(portalLabel);
   const safeSignOffName = escapeHtml(signOffName);
   const safeSignOffDesignation = escapeHtml(signOffDesignation);
+  const safeLogoUrl = escapeHtml(RACFORGE_LOGO_URL);
+  const safePortalUrl = escapeHtml(TRAINING_PORTAL_URL);
+  const mergedSocials = { ...DEFAULT_SOCIALS, ...(socials ?? {}) };
 
-  return `<!doctype html>
+  const footerLinks: string[] = [];
+  if (mergedSocials.website) {
+    footerLinks.push(
+      `<a href="${escapeHtml(mergedSocials.website)}" style="color:#cbd5e1;text-decoration:none;font-weight:600;">www.racforge.com</a>`,
+    );
+  }
+  footerLinks.push(
+    `<a href="${safePortalUrl}" style="color:#cbd5e1;text-decoration:none;font-weight:600;">training.racforge.com</a>`,
+  );
+  if (mergedSocials.linkedin) {
+    footerLinks.push(
+      `<a href="${escapeHtml(mergedSocials.linkedin)}" style="color:#cbd5e1;text-decoration:none;">LinkedIn</a>`,
+    );
+  }
+  if (mergedSocials.youtube) {
+    footerLinks.push(
+      `<a href="${escapeHtml(mergedSocials.youtube)}" style="color:#cbd5e1;text-decoration:none;">YouTube</a>`,
+    );
+  }
+  if (mergedSocials.instagram) {
+    footerLinks.push(
+      `<a href="${escapeHtml(mergedSocials.instagram)}" style="color:#cbd5e1;text-decoration:none;">Instagram</a>`,
+    );
+  }
+  if (mergedSocials.x) {
+    footerLinks.push(
+      `<a href="${escapeHtml(mergedSocials.x)}" style="color:#cbd5e1;text-decoration:none;">X</a>`,
+    );
+  }
+
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>RAC Forge Pvt. Ltd.</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <title>RAC Forge Private Limited</title>
 </head>
-<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:Arial,Helvetica,sans-serif;color:#1e293b;">
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:Arial,Helvetica,sans-serif;color:#1e293b;-webkit-font-smoothing:antialiased;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f1f5f9;padding:24px 12px;">
     <tr>
       <td align="center">
         <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" style="max-width:640px;width:100%;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
-
-          <!-- ==================== HEADER ==================== -->
+          <!-- Top Accent Bar -->
           <tr>
-            <td style="background-color:#0f172a;padding:20px 24px;border-bottom:3px solid #2563eb;">
+            <td style="height:4px;background-color:#1F6E82;font-size:0;line-height:0;">&nbsp;</td>
+          </tr>
+          <!-- Official RAC Forge Branded Header -->
+          <tr>
+            <td style="padding:20px 28px;background-color:#ffffff;border-bottom:1px solid #e2e8f0;">
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                 <tr>
-                  <td style="vertical-align:middle;">
-                    <table role="presentation" cellpadding="0" cellspacing="0" border="0">
-                      <tr>
-                        <td style="vertical-align:middle;padding-right:12px;">
-                          <img
-                            src="${RACFORGE_LOGO_URL}"
-                            alt="RAC Forge Pvt. Ltd."
-                            width="44"
-                            height="44"
-                            style="display:block;width:44px;height:44px;border-radius:8px;object-fit:contain;border:0;background-color:#ffffff;padding:2px;"
-                          />
-                        </td>
-                        <td style="vertical-align:middle;">
-                          <div style="font-size:17px;font-weight:700;color:#ffffff;letter-spacing:0.3px;line-height:1.2;">
-                            RAC Forge Pvt. Ltd.
-                          </div>
-                          <div style="font-size:11px;color:#94a3b8;margin-top:3px;letter-spacing:0.4px;">
-                            Global Medical Device Regulatory &amp; Compliance
-                          </div>
-                        </td>
-                      </tr>
-                    </table>
+                  <td valign="middle" style="width:52px;">
+                    <img src="${safeLogoUrl}" alt="RAC Forge Private Limited" width="44" height="44" style="display:block;width:44px;height:44px;object-fit:contain;border-radius:8px;border:1px solid #e2e8f0;padding:2px;background-color:#ffffff;" />
                   </td>
-                  <td align="right" style="vertical-align:middle;">
-                    <span style="display:inline-block;background-color:#1e3a8a;color:#bfdbfe;border:1px solid #3b82f6;font-size:10px;font-weight:700;letter-spacing:0.8px;padding:4px 10px;border-radius:999px;">
-                      ${portalLabel}
-                    </span>
+                  <td valign="middle" style="padding-left:12px;">
+                    <div style="font-size:15px;font-weight:700;color:#0D2C45;letter-spacing:0.4px;line-height:1.25;">RAC FORGE PRIVATE LIMITED</div>
+                    <div style="font-size:11px;color:#64748b;margin-top:2px;line-height:1.3;">Shaping Compliance, Empowering Healthcare Innovation</div>
+                  </td>
+                  <td align="right" valign="middle" style="white-space:nowrap;">
+                    <span style="display:inline-block;font-size:10px;font-weight:700;letter-spacing:0.9px;color:#1F6E82;text-transform:uppercase;border:1px solid #cbd5e1;border-radius:6px;padding:4px 9px;background-color:#f8fafc;">${safePortalLabel}</span>
                   </td>
                 </tr>
               </table>
             </td>
           </tr>
-
-          <!-- ==================== DYNAMIC MIDDLE BODY ==================== -->
+          <!-- Dynamic Email Body -->
           <tr>
-            <td style="padding:28px 24px 16px 24px;font-size:14px;line-height:1.65;color:#1e293b;">
+            <td style="padding:28px 28px 22px;font-size:14px;line-height:1.65;color:#1e293b;">
               ${bodyHtml}
-            </td>
-          </tr>
-
-          <!-- ==================== SIGN-OFF BLOCK ==================== -->
-          <tr>
-            <td style="padding:8px 24px 24px 24px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid #e2e8f0;padding-top:16px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:24px;border-top:1px solid #e2e8f0;padding-top:16px;">
                 <tr>
-                  <td style="font-size:13px;line-height:1.5;color:#334155;">
-                    <div style="font-weight:700;color:#0f172a;">${safeSignOffName}</div>
+                  <td style="font-size:13px;line-height:1.55;color:#334155;">
+                    <div style="font-weight:700;color:#0D2C45;">${safeSignOffName}</div>
                     <div style="font-size:12px;color:#64748b;margin-top:2px;">${safeSignOffDesignation}</div>
                     <div style="font-size:12px;color:#64748b;margin-top:4px;">
-                      Support &amp; Training Desk:
-                      <a href="mailto:${TRAINING_MAIL_SENDER}" style="color:#2563eb;text-decoration:none;font-weight:600;">${TRAINING_MAIL_SENDER}</a>
+                      Official Desk:
+                      <a href="mailto:${TRAINING_MAIL_SENDER}" style="color:#1F6E82;text-decoration:none;font-weight:600;">${TRAINING_MAIL_SENDER}</a>
                     </div>
                   </td>
                 </tr>
               </table>
             </td>
           </tr>
-
-          <!-- ==================== FOOTER ==================== -->
+          <!-- Official RAC Forge Dark Footer -->
           <tr>
-            <td style="background-color:#0f172a;padding:18px 24px;text-align:center;">
-              <div style="margin-bottom:8px;">
-                ${socialLinksHtml}
+            <td style="padding:20px 28px;background-color:#0D2C45;color:#cbd5e1;font-size:12px;line-height:1.6;">
+              <div style="font-weight:700;color:#ffffff;font-size:13px;margin-bottom:4px;">RAC Forge Private Limited</div>
+              <div style="color:#94a3b8;font-size:11px;margin-bottom:10px;">
+                Global Medical Device Regulatory &amp; Compliance &middot; Official Automated Notification
               </div>
-              <div style="font-size:11px;color:#94a3b8;line-height:1.5;">
-                &copy; ${new Date().getFullYear()} RAC Forge Pvt. Ltd. &middot; All Rights Reserved.<br />
-                Automated notification dispatched via RAC Forge Training Academy (${TRAINING_PORTAL_URL}).
+              <div style="font-size:11px;color:#94a3b8;margin-bottom:8px;">
+                ${footerLinks.join(' &nbsp;&middot;&nbsp; ')}
+              </div>
+              <div style="font-size:11px;color:#64748b;">
+                &copy; ${new Date().getFullYear()} RAC Forge Private Limited. All rights reserved.
               </div>
             </td>
           </tr>
-
         </table>
       </td>
     </tr>
@@ -345,11 +348,11 @@ export function buildTraineeWelcomeEmail(params: {
       </tr>
     </table>`
     : `
-    <ol style="margin:0;padding-left:20px;color:#334155;">
-      <li style="margin-bottom:6px;"><strong>Sign in with Google:</strong> Visit <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;">${safePortal}</a> using <strong>${safeEmail}</strong>.</li>
-      <li style="margin-bottom:6px;"><strong>Submit Your First-Login Profile:</strong> Enter your full legal name, reachable phone number, country, and contact email.</li>
-      <li style="margin-bottom:6px;"><strong>Complete Assigned Modules &amp; Assessments:</strong> Watch each assigned training video in sequence and pass its knowledge questionnaire to unlock the next module.</li>
-      <li><strong>24-Hour Per-Video Window:</strong> Complete each unlocked video and its questionnaire within <strong>24 hours</strong> of access approval or finishing the previous module to stay in good standing.</li>
+    <ol style="margin:0 0 18px;padding-left:20px;color:#334155;font-size:13px;line-height:1.65;">
+      <li style="margin-bottom:8px;"><strong>Sign in with Google:</strong> Visit <a href="${safePortal}" style="color:#2563eb;text-decoration:underline;font-weight:600;">${safePortal}</a> using <strong>${safeEmail}</strong>.</li>
+      <li style="margin-bottom:8px;"><strong>Complete First-Login Identity &amp; Agreement Profile:</strong> Enter your full legal name, phone number, country, National ID number, complete address, and preferred payout method — stored once for your RAC Forge agreement and certificates.</li>
+      <li style="margin-bottom:8px;"><strong>Complete Assigned Modules &amp; Questionnaires:</strong> Watch each training video in sequence and pass its proctored assessment within <strong>24 hours</strong> of unlock to earn your official Preliminary and Course Completion Certificates.</li>
+      <li><strong>Whitelist RAC Forge Emails in Gmail:</strong> Create a Gmail filter for <span style="font-family:Courier,monospace;">@racforge.com</span> &rarr; <strong>Never send it to Spam</strong> so you never miss module notifications, certificates, or meeting invites.</li>
     </ol>`;
 
   const bodyHtml = `
@@ -473,13 +476,6 @@ export function buildCertificateIssuedEmail(params: {
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0;background-color:#0f172a;padding:6px;border-radius:10px;">
       <tr>
         <td style="background-color:#ffffff;border:2px solid ${accentBorder};border-radius:6px;padding:24px 20px;text-align:center;">
-          <img
-            src="${RACFORGE_LOGO_URL}"
-            alt="RAC Forge Private Limited"
-            width="42"
-            height="42"
-            style="display:block;margin:0 auto 10px;width:42px;height:42px;object-fit:contain;"
-          />
           <div style="font-size:11px;font-weight:700;letter-spacing:2px;color:${accentBorder};text-transform:uppercase;">
             RAC FORGE PRIVATE LIMITED &middot; TRAINING ACADEMY
           </div>
@@ -549,6 +545,7 @@ export function buildCertificateIssuedEmail(params: {
 export function buildFirstLoginProfileConfirmedEmail(params: {
   recipientEmail: string;
   legalName: string;
+  teamRole?: string;
   phone: string;
   country: string;
   nationalIdNumber: string;
@@ -556,6 +553,7 @@ export function buildFirstLoginProfileConfirmedEmail(params: {
   preferredPaymentMethod?: string;
 }): { subject: string; html: string } {
   const safeName = escapeHtml(params.legalName.trim() || 'Team Member');
+  const safeRole = escapeHtml((params.teamRole ?? '').trim() || 'Authorized Team Member');
   const safeEmail = escapeHtml(params.recipientEmail.trim().toLowerCase());
   const safePhone = escapeHtml(params.phone.trim());
   const safeCountry = escapeHtml(params.country.trim());
@@ -568,11 +566,12 @@ export function buildFirstLoginProfileConfirmedEmail(params: {
     <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Identity &amp; Agreement Profile Saved</h1>
     <p style="margin:0 0 14px;">Hello ${safeName},</p>
     <p style="margin:0 0 14px;">
-      Your verified first-login onboarding profile has been saved in the <strong>RAC Forge Training Academy Portal</strong> and linked to your contractor &amp; certificate records.
+      Your verified first-login onboarding profile has been saved in the <strong>RAC Forge Training Academy Portal</strong> and linked to your official RAC Forge agreement, onboarding, and certificate records.
     </p>
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
       <tr>
         <td style="padding:16px 18px;font-size:13px;line-height:1.65;color:#1e293b;">
+          <div><strong>Assigned Team / Role:</strong> ${safeRole}</div>
           <div><strong>Legal Name:</strong> ${safeName}</div>
           <div><strong>Verified Gmail:</strong> <span style="font-family:Courier,monospace;">${safeEmail}</span></div>
           <div><strong>Phone:</strong> <span style="font-family:Courier,monospace;">${safePhone}</span></div>
@@ -887,12 +886,156 @@ export function buildSalesContractChangesRequestedEmail(params: {
   };
 }
 
+export function buildSalesContractSigningInstructionsEmail(params: {
+  toEmail: string;
+  toName?: string;
+  contractRefNo: string;
+  qualifyingVideoTitle?: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.toName ?? '').trim() || params.toEmail.split('@')[0] || 'Candidate',
+  );
+  const safeEmail = escapeHtml(params.toEmail.trim().toLowerCase());
+  const safeRef = escapeHtml(params.contractRefNo.trim() || 'Assigned on Portal');
+  const safeVideo = escapeHtml((params.qualifyingVideoTitle ?? '').trim());
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Next Step: Sign Your Independent Sales Contractor Agreement</h1>
+    <p style="margin:0 0 14px;">Congratulations ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      Now that you have passed your qualifying certificate assessment${safeVideo ? ` (<strong>${safeVideo}</strong>)` : ''} and earned your official certificate (sent in a separate email), your <strong>Independent Business Development Manager (BDM) Contractor Agreement</strong> with <strong>RAC Forge Pvt. Ltd.</strong> has been automatically issued to <strong>${safeEmail}</strong>.
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;font-size:13px;line-height:1.65;">
+          <div><strong>Contract Reference No.:</strong> <span style="font-family:Courier,monospace;color:#0D2C45;font-weight:700;">${safeRef}</span></div>
+          <div><strong>Authorized Account:</strong> <span style="font-family:Courier,monospace;">${safeEmail}</span></div>
+          <div><strong>Status:</strong> Ready for Digital Signing</div>
+        </td>
+      </tr>
+    </table>
+    <h2 style="margin:18px 0 8px;font-size:15px;color:#0f172a;">How to Complete &amp; Sign Your Agreement</h2>
+    <ol style="margin:0 0 18px;padding-left:20px;color:#334155;font-size:13px;line-height:1.65;">
+      <li style="margin-bottom:6px;"><strong>Open the Sales Contract Tab:</strong> Sign in at <a href="${safePortal}" style="color:#1F6E82;font-weight:600;text-decoration:underline;">${safePortal}</a> and open <strong>Sales Contract</strong> from the menu.</li>
+      <li style="margin-bottom:6px;"><strong>Verify Your Identity Details &amp; Photo:</strong> Review your pre-filled National ID, address, payout method, and Google Business Profile name (created upon receiving your Preliminary Certificate), then upload a clear profile photograph.</li>
+      <li style="margin-bottom:6px;"><strong>Review &amp; Confirm All Agreement Clauses:</strong> Select India or International jurisdiction and confirm each clause.</li>
+      <li><strong>Upload Signature &amp; Submit:</strong> Upload a clear image of your handwritten signature and submit. After-Onboarding modules unlock immediately upon submission, and RAC Forge CRM access unlocks once approved by our authorized signatory.</li>
+    </ol>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#1F6E82;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Sign Sales Contractor Agreement Now</a>
+    </div>
+  `;
+
+  return {
+    subject: `Action Required: Sign Your RAC Forge Sales Contractor Agreement (${params.contractRefNo})`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'Atul Sharma Sankhyayan',
+      signOffDesignation: 'Authorized Signatory · RAC Forge Private Limited',
+    }),
+  };
+}
+
+export function buildOverdueTrainingReminderEmail(params: {
+  learnerName?: string;
+  toEmail: string;
+  videoTitle: string;
+  trackLabel: string;
+  dueSince: string;
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.learnerName ?? '').trim() || params.toEmail.split('@')[0] || 'Trainee',
+  );
+  const safeVideo = escapeHtml(params.videoTitle.trim() || 'Assigned Training Module');
+  const safeTrack = escapeHtml(params.trackLabel.trim() || 'Training Program');
+  const safeDue = escapeHtml(params.dueSince.trim() || 'Over 24 hours ago');
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#991b1b;">Action Required: Training Module Overdue (24-Hour Window)</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 14px;">
+      This is an automated reminder that an unlocked training module in your <strong>${safeTrack}</strong> track has exceeded the mandatory <strong>24-hour completion window</strong>.
+    </p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;background-color:#fff1f2;border:1px solid #fecdd3;border-radius:8px;">
+      <tr>
+        <td style="padding:16px 18px;color:#881337;font-size:13px;line-height:1.65;">
+          <div><strong>Overdue Module:</strong> ${safeVideo}</div>
+          <div><strong>Track:</strong> ${safeTrack}</div>
+          <div><strong>24-Hour Deadline Passed:</strong> ${safeDue}</div>
+        </td>
+      </tr>
+    </table>
+    <p style="margin:0 0 16px;font-size:13px;color:#475569;">
+      Please sign in immediately to watch the video and pass its assessment so your training record returns to active standing.
+    </p>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#b91c1c;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Complete Overdue Module Now</a>
+    </div>
+  `;
+
+  return {
+    subject: `Overdue Training Reminder: Please Complete "${params.videoTitle.trim()}"`,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Training Compliance Desk',
+    }),
+  };
+}
+
+export function buildAdminRoleUpdatedEmail(params: {
+  toEmail: string;
+  action: 'granted' | 'revoked';
+}): { subject: string; html: string } {
+  const safeEmail = escapeHtml(params.toEmail.trim().toLowerCase());
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+  const isGranted = params.action === 'granted';
+
+  const bodyHtml = isGranted
+    ? `
+      <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Administrator Access Granted</h1>
+      <p style="margin:0 0 14px;">Hello,</p>
+      <p style="margin:0 0 14px;">
+        Your Google account (<strong>${safeEmail}</strong>) has been granted <strong>Administrator</strong> privileges on the <strong>RAC Forge Training Academy Portal</strong>.
+      </p>
+      <div style="margin:20px 0;">
+        <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Open Admin Portal</a>
+      </div>
+    `
+    : `
+      <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Administrator Access Updated</h1>
+      <p style="margin:0 0 14px;">Hello,</p>
+      <p style="margin:0 0 14px;">
+        Administrator privileges for <strong>${safeEmail}</strong> on the <strong>RAC Forge Training Academy Portal</strong> have been removed by a primary administrator.
+      </p>
+      <p style="margin:0;font-size:13px;color:#475569;">
+        If you have questions regarding this change, please contact <a href="mailto:${TRAINING_MAIL_SENDER}" style="color:#1F6E82;">${TRAINING_MAIL_SENDER}</a>.
+      </p>
+    `;
+
+  return {
+    subject: isGranted
+      ? 'RAC Forge Training Portal — Administrator Access Granted'
+      : 'RAC Forge Training Portal — Administrator Access Removed',
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Portal Governance',
+    }),
+  };
+}
+
 export type AdminAlertEventType =
   | 'signup_request_submitted'
   | 'first_login_profile_completed'
+  | 'sales_contract_auto_invited'
   | 'sales_contract_submitted'
   | 'onboarding_completed'
   | 'certificate_issued'
+  | 'training_overdue'
   | 'proctoring_alert';
 
 export function buildAdminAlertEmail(params: {

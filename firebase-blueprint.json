@@ -765,6 +765,12 @@
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp of latest update."
+        },
+        "autoIssuedByVideoId": {
+          "type": "string",
+          "description": "Optional ID of the certificate-attached training video that triggered automatic Sales Contract issuance.",
+          "minLength": 0,
+          "maxLength": 128
         }
       },
       "required": [

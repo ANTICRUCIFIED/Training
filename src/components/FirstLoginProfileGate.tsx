@@ -135,6 +135,7 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
       void sendLearnerLifecycleEmail({
         eventType: 'first_login_profile_completed',
         learnerName: updated.legalName,
+        teamRole: roleSummary,
         phone: updated.phone,
         country: updated.country,
         nationalIdNumber: updated.nationalIdNumber,
@@ -145,6 +146,7 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
       void sendAdminAlertEmail({
         eventType: 'first_login_profile_completed',
         learnerName: updated.legalName,
+        teamRole: roleSummary,
         phone: updated.phone,
         country: updated.country,
         nationalIdNumber: updated.nationalIdNumber,
@@ -217,9 +219,10 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
               </h1>
               <p className="text-sm text-slate-600 leading-relaxed">
                 Welcome to the RAC Forge Training Portal. Your Google Gmail ID has been fetched
-                automatically. Please complete your National ID and address details below — these
-                verified particulars are stored once and automatically prepared for your
-                independent contractor agreement.
+                automatically. Please complete your National ID and residential details below —
+                these verified particulars are stored once and used to prepare your official
+                RAC Forge agreement (Operations Employment / Team Agreement or Sales Independent
+                Contractor Agreement) and training certificates.
               </p>
             </div>
 
@@ -379,14 +382,14 @@ export const FirstLoginProfileGate: React.FC<FirstLoginProfileGateProps> = ({
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <p className="text-xs text-slate-500">
-                  Saved once for training certification and contractor agreement preparation.
+                  Saved once for training certification and your Operations or Sales agreement.
                 </p>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>{saving ? 'Saving Details...' : 'Save & Continue to Portal'}</span>

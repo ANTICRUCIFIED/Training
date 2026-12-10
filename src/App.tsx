@@ -806,8 +806,21 @@ function TrainingWorkspace() {
       setPreviouslyAccepted(true);
       await googleSignIn();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
-      setAuthError(msg);
+      const rawMsg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
+      const lower = rawMsg.toLowerCase();
+      if (
+        lower.includes('popup-blocked') ||
+        lower.includes('disallowed_useragent') ||
+        lower.includes('webview')
+      ) {
+        setAuthError(
+          'Google Sign-In popup was blocked by your browser. If you opened this link from WhatsApp, Gmail, or another app, please open https://training.racforge.com directly in Chrome or Safari and try again.',
+        );
+      } else if (lower.includes('popup-closed-by-user')) {
+        setAuthError('Sign-in window was closed before completing login. Please tap Sign in with Google again.');
+      } else {
+        setAuthError(rawMsg);
+      }
     } finally {
       setSigningIn(false);
     }
@@ -1443,53 +1456,170 @@ function TrainingWorkspace() {
             className="fixed inset-0 bg-slate-900/40"
             onClick={() => setMobileNavOpen(false)}
           />
-          <div className="relative w-72 max-w-full bg-white h-full flex flex-col border-r border-slate-200 z-10">
-            <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200">
+          <div className="relative w-72 max-w-[85vw] bg-white h-full flex flex-col border-r border-slate-200 z-10">
+            <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 shrink-0">
               <BrandMark size="sm" />
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
-                className="p-1.5 text-slate-500 hover:text-slate-900"
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg cursor-pointer"
+                aria-label="Close navigation"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 p-4 space-y-5 overflow-y-auto">
-              {[...trainingNav, ...adminNav].map((item) => {
-                const Icon = item.icon;
-                const active = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors ${
-                      active
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
+            <nav className="flex-1 p-4 space-y-6 overflow-y-auto">
+              {trainingNav.length > 0 && (
+                <div>
+                  <p className="px-3 text-xs font-medium text-slate-400 mb-2">Training Windows</p>
+                  <div className="space-y-1">
+                    {trainingNav.map((item) => {
+                      const Icon = item.icon;
+                      const active = activeTab === item.id;
+                      const needsContractAction =
+                        item.id === 'sales-contract' &&
+                        (mySalesContract?.status === 'invited' ||
+                          mySalesContract?.status === 'changes_requested');
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveTab(item.id);
+                            setMobileNavOpen(false);
+                          }}
+                          className={`w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2.5 min-w-0">
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{item.label}</span>
+                          </span>
+                          {needsContractAction && (
+                            <span
+                              className={`text-xs font-semibold shrink-0 ${
+                                active ? 'text-amber-300' : 'text-amber-700'
+                              }`}
+                            >
+                              Sign
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {adminNav.length > 0 && (
+                <div>
+                  <p className="px-3 text-xs font-medium text-slate-400 mb-2">Admin Portal</p>
+                  <div className="space-y-1">
+                    {adminNav.map((item) => {
+                      const Icon = item.icon;
+                      const active = activeTab === item.id;
+                      const pendingCount =
+                        item.id === 'admin-access'
+                          ? accessRequests.filter((r) => r.status === 'pending').length
+                          : item.id === 'admin-contracts'
+                            ? allSalesContracts.filter((c) => c.status === 'submitted').length
+                            : 0;
+                      const defaulterBadgeCount =
+                        item.id === 'admin-analytics' ? overdueDefaulterCount : 0;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveTab(item.id);
+                            setMobileNavOpen(false);
+                          }}
+                          className={`w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2.5 min-w-0">
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{item.label}</span>
+                          </span>
+                          {pendingCount > 0 && (
+                            <span
+                              className={`font-mono text-xs font-semibold tabular-nums shrink-0 ${
+                                active ? 'text-amber-300' : 'text-amber-700'
+                              }`}
+                            >
+                              {pendingCount}
+                            </span>
+                          )}
+                          {defaulterBadgeCount > 0 && (
+                            <span
+                              className={`font-mono text-xs font-bold tabular-nums shrink-0 ${
+                                active ? 'text-rose-300' : 'text-rose-700'
+                              }`}
+                            >
+                              {defaulterBadgeCount}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </nav>
+
+            <div className="p-4 border-t border-slate-200 space-y-2.5 shrink-0 bg-slate-50/70">
+              <div>
+                <p className="text-xs font-medium text-slate-900 truncate">
+                  {user.displayName || user.email}
+                </p>
+                <p className="text-xs text-slate-500 truncate mt-0.5">
+                  {user.email} · {roleSummary}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 pt-1 text-xs text-slate-500">
+                <a
+                  href="/privacy"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setMobileNavOpen(false);
+                    navigateTo('/privacy');
+                  }}
+                  className="hover:text-[#0D2C45] underline"
+                >
+                  Privacy Policy
+                </a>
+                <span aria-hidden="true">·</span>
+                <a
+                  href="/terms"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setMobileNavOpen(false);
+                    navigateTo('/terms');
+                  }}
+                  className="hover:text-[#0D2C45] underline"
+                >
+                  Terms
+                </a>
+              </div>
+            </div>
           </div>
         </div>
       )}
 
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="bg-white border-b border-slate-200 h-16 px-6 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="bg-white border-b border-slate-200 h-16 px-4 sm:px-6 flex items-center justify-between gap-3 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-1.5 text-slate-600 hover:text-slate-900"
+              className="lg:hidden min-h-[44px] min-w-[44px] inline-flex items-center justify-center -ml-2 text-slate-600 hover:text-slate-900 rounded-lg cursor-pointer"
               aria-label="Open navigation"
             >
               <Menu className="w-5 h-5" />
@@ -1505,14 +1635,14 @@ function TrainingWorkspace() {
             </div>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
             <span className="hidden md:inline text-xs text-slate-500 whitespace-nowrap">
               {roleSummary}
             </span>
             <button
               type="button"
               onClick={() => void handleSignOut()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>Sign out</span>
@@ -1520,7 +1650,7 @@ function TrainingWorkspace() {
           </div>
         </header>
 
-        <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
           {activeTab === 'operations' && (
             <TrainingTrackView
               track="operations"

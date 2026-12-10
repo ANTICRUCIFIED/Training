@@ -226,6 +226,7 @@ export interface SalesContractRecord {
   reviewedBy: string;
   reviewedAt: Timestamp | null;
   reviewNote: string;
+  autoIssuedByVideoId?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }

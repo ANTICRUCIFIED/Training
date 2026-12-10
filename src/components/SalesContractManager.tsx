@@ -357,6 +357,7 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
 
       const invitedRecipients = Array.from(new Set([...res.sent, ...res.updated]));
       let mailSentCount = 0;
+      let firstMailError = '';
       if (invitedRecipients.length > 0) {
         const mailResults = await Promise.allSettled(
           invitedRecipients.map((recipientEmail) => {
@@ -372,9 +373,18 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
             });
           }),
         );
-        mailSentCount = mailResults.filter(
-          (r) => r.status === 'fulfilled' && r.value.ok,
-        ).length;
+        for (const r of mailResults) {
+          if (r.status === 'fulfilled' && r.value.ok) {
+            mailSentCount += 1;
+          } else if (!firstMailError) {
+            firstMailError =
+              r.status === 'fulfilled'
+                ? r.value.error || 'Mail relay unavailable'
+                : r.reason instanceof Error
+                  ? r.reason.message
+                  : 'Mail dispatch failed';
+          }
+        }
 
         void Promise.allSettled(
           invitedRecipients.map((recipientEmail) => {
@@ -395,16 +405,29 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
       const summaryParts: string[] = [];
       if (res.sent.length > 0) summaryParts.push(`Sent new contract to ${res.sent.length} email(s)`);
       if (res.updated.length > 0) summaryParts.push(`Updated ${res.updated.length} pending invite(s)`);
-      if (mailSentCount > 0) {
-        summaryParts.push(`Branded contract email sent from admin@racforge.com (${mailSentCount})`);
+      if (invitedRecipients.length > 0) {
+        if (mailSentCount === invitedRecipients.length) {
+          summaryParts.push(`Branded contract email sent from admin@racforge.com (${mailSentCount})`);
+        } else if (mailSentCount > 0) {
+          summaryParts.push(
+            `Contract email sent to ${mailSentCount}/${invitedRecipients.length} (${firstMailError})`,
+          );
+        } else {
+          summaryParts.push(`Contract email failed (${firstMailError || 'Mail relay unavailable'})`);
+        }
       }
       if (res.skippedAlreadySigned.length > 0) {
         summaryParts.push(`${res.skippedAlreadySigned.length} already signed/approved (kept intact)`);
       }
       if (res.invalid.length > 0) summaryParts.push(`Invalid: ${res.invalid.join(', ')}`);
 
+      const mailCompletelyFailed = invitedRecipients.length > 0 && mailSentCount === 0;
       setShareFeedback({
-        type: res.invalid.length > 0 && res.sent.length === 0 && res.updated.length === 0 ? 'error' : 'success',
+        type:
+          mailCompletelyFailed ||
+          (res.invalid.length > 0 && res.sent.length === 0 && res.updated.length === 0)
+            ? 'error'
+            : 'success',
         text: summaryParts.join(' · ') || 'No changes made.',
       });
       setSelectedListEmails([]);
@@ -499,7 +522,7 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
     setReviewError(null);
     try {
       await approveSalesContract(reviewContract, adminEmail, reviewNote);
-      void sendSalesContractApprovedEmail({
+      const mailRes = await sendSalesContractApprovedEmail({
         toEmail: reviewContract.email,
         toName: reviewContract.fullName,
         contractRefNo: reviewContract.contractRefNo,
@@ -516,6 +539,12 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
         preferredPaymentMethod: reviewContract.paymentMethod,
         contractStatus: 'approved',
         contractRefNo: reviewContract.contractRefNo,
+      });
+      setShareFeedback({
+        type: mailRes.ok ? 'success' : 'error',
+        text: mailRes.ok
+          ? `Approved contract for ${reviewContract.email}, unlocked CRM access, and sent approval email from admin@racforge.com.`
+          : `Approved contract for ${reviewContract.email} and unlocked CRM access, but approval email failed (${mailRes.error || 'Mail relay unavailable'}).`,
       });
       setReviewContract(null);
     } catch (err) {
@@ -536,7 +565,7 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
     try {
       const isExempt = operationsOrAdminEmails.has(normalizeEmail(reviewContract.email));
       await requestSalesContractChanges(reviewContract.email, adminEmail, reviewNote, isExempt);
-      void sendSalesContractChangesRequestedEmail({
+      const mailRes = await sendSalesContractChangesRequestedEmail({
         toEmail: reviewContract.email,
         toName: reviewContract.fullName,
         contractRefNo: reviewContract.contractRefNo,
@@ -547,6 +576,12 @@ export const SalesContractManager: React.FC<SalesContractManagerProps> = ({
         email: normalizeEmail(reviewContract.email),
         contractStatus: 'changes_requested',
         contractRefNo: reviewContract.contractRefNo,
+      });
+      setShareFeedback({
+        type: mailRes.ok ? 'success' : 'error',
+        text: mailRes.ok
+          ? `Requested contract revisions from ${reviewContract.email} and sent notification email from admin@racforge.com.`
+          : `Requested contract revisions from ${reviewContract.email}, but notification email failed (${mailRes.error || 'Mail relay unavailable'}).`,
       });
       setReviewContract(null);
     } catch (err) {

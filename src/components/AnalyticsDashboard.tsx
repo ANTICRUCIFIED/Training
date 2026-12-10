@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   Filter,
   LogIn,
+  Mail,
   Search,
   ShieldAlert,
   UserCheck,
@@ -20,6 +21,7 @@ import {
   sortTrainingVideos,
   videoUsesCustomTrack,
 } from '../services/firestoreService';
+import { sendOverdueTrainingReminderEmail } from '../services/mailNotificationService';
 import type {
   AccessRequestRecord,
   EngagementEvent,
@@ -394,6 +396,12 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   const [videoModalSearch, setVideoModalSearch] = useState('');
   const [videoModalOnlyPending, setVideoModalOnlyPending] = useState(false);
+  const [sendingReminderEmail, setSendingReminderEmail] = useState<string | null>(null);
+  const [reminderFeedback, setReminderFeedback] = useState<{
+    email: string;
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   const sortedAllVideos = useMemo(() => sortTrainingVideos(videos), [videos]);
 
@@ -2324,7 +2332,52 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                   · {selectedUserReport.defaulterReason}
                 </p>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {selectedUserReport.isOverdueDefaulter && (
+                  <button
+                    type="button"
+                    disabled={sendingReminderEmail === selectedUserReport.email}
+                    onClick={async () => {
+                      const firstOverdue = selectedUserReport.assignedVideos.find(
+                        (d) => d.isOverdue,
+                      );
+                      if (!firstOverdue) return;
+                      setSendingReminderEmail(selectedUserReport.email);
+                      setReminderFeedback(null);
+                      const dueText = firstOverdue.dueAtMs
+                        ? `${formatDueTimestamp(firstOverdue.dueAtMs)} (${formatDeadlineDuration(firstOverdue.overdueByMs)} overdue)`
+                        : `${formatDeadlineDuration(firstOverdue.overdueByMs)} overdue`;
+                      const trackParts: string[] = [];
+                      if (selectedUserReport.operationsAccess) trackParts.push('Operations Team');
+                      if (selectedUserReport.salesAccess) trackParts.push('Sales Team (BDM)');
+                      if (selectedUserReport.customAccess) trackParts.push('Custom Audience');
+                      const trackLabel = trackParts.join(' · ') || 'Assigned Training';
+                      const res = await sendOverdueTrainingReminderEmail({
+                        toEmail: selectedUserReport.email,
+                        learnerName: selectedUserReport.name,
+                        videoTitle: firstOverdue.video.title,
+                        trackLabel,
+                        dueSince: dueText,
+                      });
+                      setSendingReminderEmail(null);
+                      setReminderFeedback({
+                        email: selectedUserReport.email,
+                        type: res.ok ? 'success' : 'error',
+                        text: res.ok
+                          ? `Overdue training reminder emailed from admin@racforge.com to ${selectedUserReport.email}.`
+                          : `Could not send reminder (${res.error || 'Mail relay unavailable'}).`,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-rose-700 rounded-lg hover:bg-rose-800 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    <span>
+                      {sendingReminderEmail === selectedUserReport.email
+                        ? 'Sending...'
+                        : 'Send Overdue Reminder'}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleExportSingleUser(selectedUserReport)}
@@ -2343,6 +2396,17 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 </button>
               </div>
             </div>
+            {reminderFeedback && reminderFeedback.email === selectedUserReport.email && (
+              <div
+                className={`px-6 py-2.5 text-xs border-b ${
+                  reminderFeedback.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-red-50 border-red-200 text-red-800'
+                }`}
+              >
+                {reminderFeedback.text}
+              </div>
+            )}
 
             {/* Modal Sub-Tabs */}
             <div className="px-6 border-b border-slate-200 bg-slate-50 flex items-center gap-6 overflow-x-auto">

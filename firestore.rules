@@ -287,7 +287,7 @@ service cloud.firestore {
 
     function isValidSalesContract(data, emailId) {
       return data.keys().hasAll(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'autoIssuedByVideoId', 'createdAt', 'updatedAt'])
         && isValidEmailId(data.email)
         && data.email == emailId
         && data.uid is string && data.uid.size() <= 128 && (data.uid == '' || isValidId(data.uid))
@@ -312,6 +312,7 @@ service cloud.firestore {
         && data.reviewedBy is string && data.reviewedBy.size() <= 254
         && (data.reviewedAt == null || data.reviewedAt is timestamp)
         && data.reviewNote is string && data.reviewNote.size() <= 500
+        && (!('autoIssuedByVideoId' in data) || (data.autoIssuedByVideoId is string && data.autoIssuedByVideoId.size() <= 128 && (data.autoIssuedByVideoId == '' || isValidId(data.autoIssuedByVideoId))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -646,18 +647,46 @@ service cloud.firestore {
     match /salesContracts/{emailId} {
       allow get: if isValidEmailId(emailId) && (isAdmin() || (isSignedIn() && emailId == userEmail()));
       allow list: if isAdmin();
-      allow create: if isBootstrapAdmin()
-        && isValidEmailId(emailId)
+      allow create: if isValidEmailId(emailId)
         && isValidSalesContract(incoming(), emailId)
         && incoming().status == 'invited'
-        && incoming().invitedBy == userEmail()
         && incoming().uid == ''
         && incoming().submittedAt == null
         && incoming().reviewedBy == ''
         && incoming().reviewedAt == null
         && incoming().reviewNote == ''
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Bootstrap Admin manually issues a Sales Contract invite
+          (
+            isBootstrapAdmin()
+            && incoming().invitedBy == userEmail()
+          )
+          // Action 2: Automated proof-gated issuance strictly after a Sales Team learner passes a certificate-attached video
+          || (
+            isSignedIn()
+            && emailId == userEmail()
+            && hasTeamAccessRecord()
+            && teamAccessData().salesAccess == true
+            && incoming().invitedBy == 'admin@racforge.com'
+            && ('autoIssuedByVideoId' in incoming())
+            && incoming().autoIssuedByVideoId is string
+            && isValidId(incoming().autoIssuedByVideoId)
+            && exists(/databases/$(database)/documents/videos/$(incoming().autoIssuedByVideoId))
+            && get(/databases/$(database)/documents/videos/$(incoming().autoIssuedByVideoId)).data.certificateTrigger in ['preliminary', 'course_completion']
+            && exists(/databases/$(database)/documents/progress/$(request.auth.uid + '_' + incoming().autoIssuedByVideoId))
+            && get(/databases/$(database)/documents/progress/$(request.auth.uid + '_' + incoming().autoIssuedByVideoId)).data.passed == true
+            && incoming().profilePhotoDataUrl == ''
+            && incoming().signatureDataUrl == ''
+            && incoming().acceptedClauses.size() == 0
+            && incoming().fullName == ''
+            && incoming().phone == ''
+            && incoming().address == ''
+            && incoming().paymentMethod == ''
+            && incoming().gbpBusinessName == ''
+          )
+        );
       allow update: if isSignedIn()
         && isValidEmailId(emailId)
         && isValidSalesContract(incoming(), emailId)

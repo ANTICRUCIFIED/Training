@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  autoIssueSalesContractOnCertificatePass,
   getVideoOrderForTrack,
   normalizeEmail,
   recordProctoringLog,
@@ -200,6 +201,34 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         : trackVideos.filter((v) => deadlineMap[v.id]?.isOverdue),
     [trackVideos, deadlineMap, isAdmin, adminUnlockAll],
   );
+
+  // Automated 24-hour overdue training reminder (deduplicated per learner + video)
+  useEffect(() => {
+    if (isAdmin || overdueVideos.length === 0) return;
+    const firstOverdue = overdueVideos[0];
+    const dl = deadlineMap[firstOverdue.id];
+    if (!dl || !dl.isOverdue || dl.dueAtMs <= 0) return;
+
+    const trackLabel = getTeamDisplayLabel(track);
+    const dueSince = formatDueTimestamp(dl.dueAtMs);
+
+    void sendLearnerLifecycleEmail({
+      eventType: 'training_overdue_reminder',
+      learnerName: learnerDisplayName,
+      videoTitle: firstOverdue.title,
+      trackLabel,
+      dueSince,
+      dedupeKey: `overdue_24h_${user.uid}_${firstOverdue.id}`,
+    });
+    void sendAdminAlertEmail({
+      eventType: 'training_overdue',
+      learnerName: learnerDisplayName,
+      videoTitle: firstOverdue.title,
+      trackLabel,
+      dueSince,
+      dedupeKey: `admin_overdue_24h_${user.uid}_${firstOverdue.id}`,
+    });
+  }, [isAdmin, overdueVideos, deadlineMap, track, learnerDisplayName, user.uid]);
 
   // Determine unlocked status per module sequentially
   const unlockedMap = useMemo(() => {
@@ -942,6 +971,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
           eventType: 'onboarding_completed',
           learnerName: learnerDisplayName,
           trackLabel,
+          videoTitle: video.title,
           dedupeKey: `admin_onboarding_done_${user.uid}_${track}`,
         });
         void pushCrmPortalSyncEvent({
@@ -953,7 +983,43 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       }
     }
 
-    // 2. Preliminary Training Certificate email
+    // Helper: Step 2 of Certificate-Attached Pass for Sales Team — auto-issue contract & send SEPARATE Mail #2
+    const triggerPostCertificateSalesContract = async () => {
+      if (track !== 'sales' || isAdmin) return;
+      try {
+        const autoContract = await autoIssueSalesContractOnCertificatePass(user, video);
+        if (autoContract.created && autoContract.contractRefNo) {
+          const contractMailRes = await sendLearnerLifecycleEmail({
+            eventType: 'sales_contract_auto_invited',
+            learnerName: learnerDisplayName,
+            contractRefNo: autoContract.contractRefNo,
+            videoTitle: video.title,
+            dedupeKey: `sales_contract_auto_${user.uid}_${autoContract.contractRefNo}`,
+          });
+          if (contractMailRes.ok) {
+            dispatchedLabels.push('Sales Contractor Agreement signing instructions (separate email)');
+          }
+          void sendAdminAlertEmail({
+            eventType: 'sales_contract_auto_invited',
+            learnerName: learnerDisplayName,
+            contractRefNo: autoContract.contractRefNo,
+            videoTitle: video.title,
+            dedupeKey: `admin_sales_contract_auto_${user.uid}_${autoContract.contractRefNo}`,
+          });
+          void pushCrmPortalSyncEvent({
+            eventType: 'sales_contract_updated',
+            email: userEmail,
+            fullName: learnerDisplayName,
+            contractStatus: 'invited',
+            contractRefNo: autoContract.contractRefNo,
+          });
+        }
+      } catch (err) {
+        console.warn('Auto Sales Contract issuance skipped:', err);
+      }
+    };
+
+    // 2. Preliminary Training Certificate email (Mail #1) -> followed strictly by Sales Contract Automation (Mail #2)
     if (video.certificateTrigger === 'preliminary') {
       const certId = buildCertificateId(user.uid, video.id, 'preliminary', roleKey);
       const issueDate = formatCertificateDate();
@@ -988,9 +1054,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         roleTitle: roleInfo.roleTitle,
         issueDate,
       });
+
+      // Strictly AFTER certificate generation & Mail #1, launch Sales Contractor Agreement signing automation (Mail #2)
+      await triggerPostCertificateSalesContract();
     }
 
-    // 3. Course Completion Certificate email
+    // 3. Course Completion Certificate email (Mail #1) -> plus Sales Contract safety check if none exists yet
     if (video.certificateTrigger === 'course_completion') {
       const certId = buildCertificateId(user.uid, video.id, 'course_completion', roleKey);
       const issueDate = formatCertificateDate();
@@ -1028,6 +1097,8 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         roleTitle: roleInfo.roleTitle,
         issueDate,
       });
+
+      await triggerPostCertificateSalesContract();
     }
 
     if (dispatchedLabels.length > 0) {
@@ -1815,7 +1886,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                       type="button"
                       disabled={submittingQuiz}
                       onClick={handleProceedToQuestionnaire}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors whitespace-normal sm:whitespace-nowrap text-center cursor-pointer w-full sm:w-auto"
                     >
                       <span>
                         {submittingQuiz
@@ -1828,7 +1899,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                               ? 'Completed'
                               : 'Finished Watching — Complete Video'}
                       </span>
-                      <ArrowRight className="w-3.5 h-3.5" />
+                      <ArrowRight className="w-3.5 h-3.5 shrink-0" />
                     </button>
                   </div>
                 </div>
@@ -1933,6 +2004,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                               ? 'No compatible camera was found on this device. Your assessment session and any screen-switch or copy/capture attempts remain monitored and logged.'
                               : 'Allow webcam access in your browser prompt to unlock the assessment questions.'}
                         </p>
+                        <p className="sm:hidden text-[11px] font-medium text-[#0D2C45] mt-1.5">
+                          Phone tip: Turn on Do Not Disturb and avoid pulling down the notification
+                          shade during the quiz so alerts are not flagged as screen switches.
+                        </p>
                       </div>
                     </div>
 
@@ -1942,7 +2017,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setCameraRetryNonce((n) => n + 1)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] transition-colors whitespace-nowrap shrink-0 cursor-pointer w-full sm:w-auto"
                       >
                         <Camera className="w-3.5 h-3.5" />
                         <span>
@@ -2064,12 +2139,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                             </p>
                           </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
                           <button
                             type="button"
                             disabled={downloadingCert}
                             onClick={() => void handlePrintActiveCertificate()}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer flex-1 sm:flex-none"
                           >
                             <span>Print A4</span>
                           </button>
@@ -2077,13 +2152,26 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                             type="button"
                             disabled={downloadingCert}
                             onClick={() => void handleDownloadActiveCertificate()}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-normal sm:whitespace-nowrap text-center cursor-pointer flex-1 sm:flex-none"
                           >
-                            <Download className="w-3.5 h-3.5" />
+                            <Download className="w-3.5 h-3.5 shrink-0" />
                             <span>
                               {downloadingCert ? 'Preparing PDF...' : 'Download Certificate (PDF)'}
                             </span>
                           </button>
+                          {track === 'sales' &&
+                            !isAdmin &&
+                            !isSalesContractSigned &&
+                            onOpenSalesContract && (
+                              <button
+                                type="button"
+                                onClick={onOpenSalesContract}
+                                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] transition-colors whitespace-normal sm:whitespace-nowrap text-center cursor-pointer w-full sm:w-auto"
+                              >
+                                <FileSignature className="w-3.5 h-3.5 shrink-0" />
+                                <span>Sign Sales Contractor Agreement</span>
+                              </button>
+                            )}
                         </div>
                       </div>
                     )}

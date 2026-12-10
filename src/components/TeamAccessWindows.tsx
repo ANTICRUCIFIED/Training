@@ -38,6 +38,7 @@ import {
   pushCrmPortalSyncEvent,
   sendAccessRequestDeclinedEmail,
   sendAccessRevokedEmail,
+  sendAdminRoleUpdatedEmail,
   sendPortalInvitationEmail,
   sendTraineeApprovalWelcomeEmail,
 } from '../services/mailNotificationService';
@@ -90,6 +91,7 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
   const [emailInput, setEmailInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [resendingEmail, setResendingEmail] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
   );
@@ -153,6 +155,7 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
         }
       }
 
+      const mailAllFailed = newlyApprovedEmails.length > 0 && sentCount === 0;
       const mailSuffix =
         newlyApprovedEmails.length === 0
           ? ''
@@ -160,11 +163,11 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
             ? ` Welcome email sent from admin@racforge.com to ${sentCount} trainee(s).`
             : sentCount > 0
               ? ` Welcome email sent to ${sentCount}/${newlyApprovedEmails.length} trainee(s) (${firstMailError}).`
-              : ` Welcome email pending: ${firstMailError}`;
+              : ` Welcome email failed (${firstMailError || 'Mail relay unavailable'}) — use Resend on the member row to retry.`;
 
       if (invalid.length > 0 && added.length > 0) {
         setFeedback({
-          type: 'success',
+          type: mailAllFailed ? 'error' : 'success',
           text: `Granted access to ${added.length} email(s).${mailSuffix} Skipped invalid: ${invalid.join(', ')}`,
         });
       } else if (invalid.length > 0) {
@@ -174,7 +177,7 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
         });
       } else {
         setFeedback({
-          type: 'success',
+          type: mailAllFailed ? 'error' : 'success',
           text: `Granted ${teamLabel} access to ${added.length} member(s).${mailSuffix}`,
         });
       }
@@ -209,16 +212,56 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
     }
   };
 
+  const handleResendWelcome = async (member: TeamAccessRecord) => {
+    setResendingEmail(member.email);
+    setFeedback(null);
+    try {
+      const res =
+        team === 'sales'
+          ? await sendPortalInvitationEmail({ toEmail: member.email })
+          : await sendTraineeApprovalWelcomeEmail({
+              toEmail: member.email,
+              toName: member.displayName,
+              team,
+            });
+      if (res.ok) {
+        setFeedback({
+          type: 'success',
+          text: `Resent branded ${team === 'sales' ? 'BDM invitation & trainee journey' : `${teamLabel} welcome`} email from admin@racforge.com to ${member.email}.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          text: `Could not resend email to ${member.email} (${res.error || 'Mail relay unavailable'}).`,
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to resend email.',
+      });
+    } finally {
+      setResendingEmail(null);
+    }
+  };
+
   const handleRevoke = async (email: string) => {
+    setFeedback(null);
     try {
       const targetMember = members.find(
         (m) => normalizeEmail(m.email) === normalizeEmail(email),
       );
       await revokeTeamAccessEmail(email, team, adminUid);
-      void sendAccessRevokedEmail({
+      const mailRes = await sendAccessRevokedEmail({
         toEmail: email,
         toName: targetMember?.displayName,
         team,
+      });
+      setFeedback({
+        type: mailRes.ok ? 'success' : 'error',
+        text: mailRes.ok
+          ? `Revoked ${teamLabel} access for ${email} and emailed notification from admin@racforge.com.`
+          : `Revoked ${teamLabel} access for ${email}, but notification email failed (${mailRes.error || 'Mail relay unavailable'}).`,
       });
       void pushCrmPortalSyncEvent({
         eventType: 'team_access_updated',
@@ -357,14 +400,26 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
                     )}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleRevoke(member.email)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Revoke</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={resendingEmail === member.email}
+                    onClick={() => void handleResendWelcome(member)}
+                    title={`Resend branded ${team === 'sales' ? 'BDM invitation & trainee journey' : `${teamLabel} welcome`} email from admin@racforge.com`}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#1F6E82] hover:bg-teal-50 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{resendingEmail === member.email ? 'Sending...' : 'Resend'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRevoke(member.email)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Revoke</span>
+                  </button>
+                </div>
               </div>
             );
           })
@@ -384,6 +439,7 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
 }) => {
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [adminError, setAdminError] = useState<string | null>(null);
+  const [adminSuccess, setAdminSuccess] = useState<string | null>(null);
   const [addingAdmin, setAddingAdmin] = useState(false);
 
   // Approval queue state
@@ -477,14 +533,16 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         (r) => normalizeEmail(r.email) === normalizeEmail(email),
       );
       await rejectSalesAccessRequest(email, adminUid, 'Declined by administrator');
-      void sendAccessRequestDeclinedEmail({
+      const mailRes = await sendAccessRequestDeclinedEmail({
         toEmail: email,
         toName: targetReq?.displayName,
         remark: 'Declined by administrator',
       });
       setApprovalFeedback({
-        type: 'success',
-        text: `Declined Sales access request for ${email} and sent notification email from admin@racforge.com.`,
+        type: mailRes.ok ? 'success' : 'error',
+        text: mailRes.ok
+          ? `Declined Sales access request for ${email} and sent notification email from admin@racforge.com.`
+          : `Declined Sales access request for ${email}, but decline email failed (${mailRes.error || 'Mail relay unavailable'}).`,
       });
     } catch (err) {
       setApprovalFeedback({
@@ -499,14 +557,53 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
   const handleAddAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminError(null);
+    setAdminSuccess(null);
     setAddingAdmin(true);
     try {
-      await addAdminEmail(newAdminEmail, adminUid);
+      const cleaned = normalizeEmail(newAdminEmail);
+      await addAdminEmail(cleaned, adminUid);
       setNewAdminEmail('');
+      const mailRes = await sendAdminRoleUpdatedEmail({
+        toEmail: cleaned,
+        action: 'granted',
+      });
+      if (mailRes.ok) {
+        setAdminSuccess(
+          `Added ${cleaned} as Co-Administrator and sent confirmation email from admin@racforge.com.`,
+        );
+      } else {
+        setAdminError(
+          `Added ${cleaned} as Co-Administrator, but email notification failed (${mailRes.error || 'Mail relay unavailable'}).`,
+        );
+      }
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : 'Could not add administrator.');
     } finally {
       setAddingAdmin(false);
+    }
+  };
+
+  const handleRemoveAdmin = async (email: string) => {
+    setAdminError(null);
+    setAdminSuccess(null);
+    try {
+      const cleaned = normalizeEmail(email);
+      await removeAdminEmail(cleaned);
+      const mailRes = await sendAdminRoleUpdatedEmail({
+        toEmail: cleaned,
+        action: 'revoked',
+      });
+      if (mailRes.ok) {
+        setAdminSuccess(
+          `Removed Co-Administrator access for ${cleaned} and emailed notification from admin@racforge.com.`,
+        );
+      } else {
+        setAdminError(
+          `Removed Co-Administrator access for ${cleaned}, but notification email failed (${mailRes.error || 'Mail relay unavailable'}).`,
+        );
+      }
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : 'Could not remove administrator.');
     }
   };
 
@@ -552,52 +649,63 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
     setInviteFeedback(null);
     try {
       const existingSalesSet = new Set(salesMembers.map((m) => normalizeEmail(m.email)));
-      const { added: preApprovedEmails } = await grantTeamAccessEmails(
-        validEmails,
-        'sales',
-        adminUid,
-      );
-      const newlyPreApproved = preApprovedEmails.filter(
-        (email) => !existingSalesSet.has(normalizeEmail(email)),
+
+      // Step 1: Dispatch invitation email(s) FIRST so failed emails never pre-approve candidates silently
+      const mailOutcomes = await Promise.all(
+        validEmails.map(async (email) => ({
+          email,
+          res: await sendPortalInvitationEmail({ toEmail: email }),
+        })),
       );
 
-      const results = await Promise.all(
-        validEmails.map((email) =>
-          sendPortalInvitationEmail({
-            toEmail: email,
-          }),
-        ),
-      );
-      let sentCount = 0;
+      const deliveredEmails: string[] = [];
+      const failedEmails: string[] = [];
       let firstError = '';
-      for (const res of results) {
-        if (res.ok) {
-          sentCount += 1;
-        } else if (!firstError && res.error) {
-          firstError = res.error;
+      for (const item of mailOutcomes) {
+        if (item.res.ok) {
+          deliveredEmails.push(item.email);
+        } else {
+          failedEmails.push(item.email);
+          if (!firstError && item.res.error) {
+            firstError = item.res.error;
+          }
         }
       }
 
-      if (sentCount > 0 || preApprovedEmails.length > 0) {
-        setInviteEmailsInput('');
+      // Step 2: Only pre-approve candidates whose invitation email was actually delivered
+      let newlyPreApproved: string[] = [];
+      if (deliveredEmails.length > 0) {
+        const { added: preApprovedEmails } = await grantTeamAccessEmails(
+          deliveredEmails,
+          'sales',
+          adminUid,
+        );
+        newlyPreApproved = preApprovedEmails.filter(
+          (email) => !existingSalesSet.has(normalizeEmail(email)),
+        );
       }
+
+      // Keep only unsent/failed emails in the input box so the admin can retry cleanly
+      setInviteEmailsInput(failedEmails.join(', '));
 
       const invalidSuffix =
         invalidEmails.length > 0 ? ` Skipped invalid: ${invalidEmails.join(', ')}.` : '';
       const preApproveSummary =
-        newlyPreApproved.length > 0
-          ? ` Pre-approved ${newlyPreApproved.length} candidate(s) in the Sales Training Window.`
-          : ' Sales Training Window access confirmed for all recipients.';
+        deliveredEmails.length === 0
+          ? ' No candidates were pre-approved because the invitation email was not sent.'
+          : newlyPreApproved.length > 0
+            ? ` Pre-approved ${newlyPreApproved.length} candidate(s) in the Sales Training Window.`
+            : ' Sales Training Window access confirmed for all invited recipients.';
 
-      if (sentCount === validEmails.length) {
+      if (deliveredEmails.length === validEmails.length) {
         setInviteFeedback({
           type: 'success',
-          text: `Sent branded RAC Forge Training Portal invitation from admin@racforge.com to ${sentCount} recipient(s).${preApproveSummary}${invalidSuffix}`,
+          text: `Sent branded RAC Forge Training Portal invitation from admin@racforge.com to ${deliveredEmails.length} recipient(s).${preApproveSummary}${invalidSuffix}`,
         });
-      } else if (sentCount > 0) {
+      } else if (deliveredEmails.length > 0) {
         setInviteFeedback({
-          type: 'success',
-          text: `Sent invitation to ${sentCount}/${validEmails.length} recipient(s) (${firstError}).${preApproveSummary}${invalidSuffix}`,
+          type: 'error',
+          text: `Sent invitation to ${deliveredEmails.length}/${validEmails.length} recipient(s). Failed for: ${failedEmails.join(', ')} (${firstError || 'Mail relay error'}).${preApproveSummary}${invalidSuffix}`,
         });
       } else {
         setInviteFeedback({
@@ -983,6 +1091,12 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
           </div>
         )}
 
+        {adminSuccess && (
+          <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
+            {adminSuccess}
+          </div>
+        )}
+
         <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
           {BOOTSTRAP_ADMIN_EMAILS.map((primaryEmail) => (
             <div
@@ -1009,7 +1123,7 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void removeAdminEmail(admin.email)}
+                  onClick={() => void handleRemoveAdmin(admin.email)}
                   className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />

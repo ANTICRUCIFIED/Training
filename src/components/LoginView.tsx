@@ -1,7 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
+  Check,
   CheckCircle2,
+  Copy,
   FileText,
   Lock,
   ShieldCheck,
@@ -38,6 +41,29 @@ export const LoginView: React.FC<LoginViewProps> = ({
 }) => {
   const [modalDoc, setModalDoc] = useState<'terms' | 'privacy' | null>(null);
   const [gateHint, setGateHint] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const isInAppWebView = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    const ua = window.navigator?.userAgent || '';
+    return /WhatsApp|FBAN|FBAV|Instagram|LinkedInApp|Line\/|GSA\/|wv\)|; wv/i.test(ua);
+  }, []);
+
+  const handleCopyPortalLink = async () => {
+    const portalUrl =
+      typeof window !== 'undefined' && window.location.origin.includes('racforge.com')
+        ? 'https://training.racforge.com'
+        : typeof window !== 'undefined'
+          ? window.location.origin
+          : 'https://training.racforge.com';
+    try {
+      await navigator.clipboard.writeText(portalUrl);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2500);
+    } catch {
+      setGateHint(`Open ${portalUrl} directly in Chrome or Safari to sign in with Google.`);
+    }
+  };
 
   const canProceedToLogin = previouslyAccepted || (readTerms && readPrivacy && agreed);
 
@@ -88,7 +114,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
       <header className="bg-white border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-8">
           <BrandMark />
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
@@ -126,9 +152,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   ? 'Sign in with Google'
                   : 'Read and agree to Terms of Service & Privacy Policy first'
               }
-              className="px-4 py-2 text-sm font-medium text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[44px] px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {signingIn ? 'Signing in...' : 'Sign in with Google'}
+              {signingIn ? 'Signing in...' : 'Sign in'}
             </button>
           </div>
         </div>
@@ -202,7 +228,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleOpenDoc('terms')}
-                      className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                      className={`min-h-[44px] flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
                         readTerms
                           ? 'bg-emerald-50/70 border-emerald-300 text-slate-900'
                           : 'bg-slate-50 border-slate-200 text-slate-900 hover:border-[#1F6E82]'
@@ -224,7 +250,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleOpenDoc('privacy')}
-                      className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                      className={`min-h-[44px] flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
                         readPrivacy
                           ? 'bg-emerald-50/70 border-emerald-300 text-slate-900'
                           : 'bg-slate-50 border-slate-200 text-slate-900 hover:border-[#1F6E82]'
@@ -285,18 +311,54 @@ export const LoginView: React.FC<LoginViewProps> = ({
               )}
             </div>
 
+            {isInAppWebView && (
+              <div className="mb-5 p-4 bg-amber-50 border border-amber-200 rounded-xl max-w-xl space-y-3">
+                <div className="flex items-start gap-2.5 text-xs text-amber-900 leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold text-amber-950">
+                      Open in Chrome or Safari for Google Sign-In
+                    </p>
+                    <p className="mt-1">
+                      It looks like you opened this portal inside an in-app browser (such as
+                      WhatsApp, Gmail, or LinkedIn). Google blocks sign-in popups inside in-app
+                      browsers — tap the menu to <strong>Open in Browser</strong> or copy the
+                      portal link below into Chrome or Safari.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPortalLink()}
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-amber-950 bg-white border border-amber-300 rounded-lg hover:bg-amber-100/70 transition-colors cursor-pointer"
+                >
+                  {copiedLink ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-700" />
+                      <span>Portal Link Copied — Paste in Chrome or Safari</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Portal Link (training.racforge.com)</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
             {authError && (
               <div className="mb-5 p-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800 max-w-xl">
                 {authError}
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-4">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3 sm:gap-4">
               <button
                 type="button"
                 onClick={handleAttemptSignIn}
                 disabled={signingIn || !canProceedToLogin}
-                className="inline-flex items-center gap-2.5 px-6 py-3 text-sm font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[44px] inline-flex items-center justify-center gap-2.5 px-6 py-3 text-sm font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <span>{signingIn ? 'Connecting Google Account...' : 'Sign in with Google'}</span>
                 <ArrowRight className="w-4 h-4" />

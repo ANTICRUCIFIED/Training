@@ -747,7 +747,7 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
   if (!isAdmin) {
     try {
       const directSnap = await getDocs(
-        query(collection(db, 'videos'), where('customEmails', 'array-contains', email)),
+        query(collection(db, 'videos'), where('customEmails', 'array-contains', email), limit(1)),
       );
       if (!directSnap.empty) {
         hasDirectCustomVideos = true;
@@ -790,7 +790,7 @@ export function subscribeTrainingVideos(
 
   if (access.isAdmin) {
     return onSnapshot(
-      query(colRef),
+      query(colRef, limit(500)),
       (snapshot) => {
         onData(sortTrainingVideos(snapshot.docs.map(mapVideoDoc)));
       },
@@ -831,7 +831,7 @@ export function subscribeTrainingVideos(
 
   // 1. Legacy segment query for backward compatibility
   if (allowedSegments.length > 0) {
-    const segQuery = query(colRef, where('segment', 'in', allowedSegments));
+    const segQuery = query(colRef, where('segment', 'in', allowedSegments), limit(250));
     unsubs.push(
       onSnapshot(
         segQuery,
@@ -848,7 +848,7 @@ export function subscribeTrainingVideos(
 
   // 2. Per-track multi-audience queries (single-field array-contains, 100% statically provable)
   for (const track of allowedAudiences) {
-    const audQuery = query(colRef, where('audiences', 'array-contains', track));
+    const audQuery = query(colRef, where('audiences', 'array-contains', track), limit(250));
     unsubs.push(
       onSnapshot(
         audQuery,
@@ -865,7 +865,7 @@ export function subscribeTrainingVideos(
 
   // 3. Direct email-targeted custom videos
   if (normEmail) {
-    const directQuery = query(colRef, where('customEmails', 'array-contains', normEmail));
+    const directQuery = query(colRef, where('customEmails', 'array-contains', normEmail), limit(250));
     unsubs.push(
       onSnapshot(
         directQuery,
@@ -894,7 +894,7 @@ export function subscribeUserProgress(
   uid: string,
   onData: (progressMap: Record<string, UserVideoProgress>) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'progress'), where('uid', '==', uid));
+  const q = query(collection(db, 'progress'), where('uid', '==', uid), limit(500));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -932,7 +932,7 @@ export function subscribeUserProgress(
 export function subscribeTeamAccessList(
   onData: (records: TeamAccessRecord[]) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'teamAccess'));
+  const q = query(collection(db, 'teamAccess'), limit(1000));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -961,7 +961,7 @@ export function subscribeTeamAccessList(
 export function subscribeAdminsList(
   onData: (records: AdminUserRecord[]) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'admins'));
+  const q = query(collection(db, 'admins'), limit(200));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -985,7 +985,7 @@ export function subscribeAdminsList(
 export function subscribeAllProgress(
   onData: (records: UserVideoProgress[]) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'progress'));
+  const q = query(collection(db, 'progress'), limit(2000));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -1021,7 +1021,7 @@ export function subscribeAllProgress(
 export function subscribeEngagementEvents(
   onData: (events: EngagementEvent[]) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'engagementEvents'), orderBy('createdAt', 'desc'));
+  const q = query(collection(db, 'engagementEvents'), orderBy('createdAt', 'desc'), limit(1000));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -1912,7 +1912,7 @@ export async function submitQuestionnaireAttempt(
 
 export async function fetchTeamAccessOnce(): Promise<TeamAccessRecord[]> {
   try {
-    const snap = await getDocs(collection(db, 'teamAccess'));
+    const snap = await getDocs(query(collection(db, 'teamAccess'), limit(1000)));
     return snap.docs.map((d) => d.data() as TeamAccessRecord);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'teamAccess');
@@ -2120,7 +2120,7 @@ export function subscribeMyTeamAccess(
 export function subscribeAccessRequests(
   onData: (records: AccessRequestRecord[]) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'accessRequests'));
+  const q = query(collection(db, 'accessRequests'), limit(500));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -2327,7 +2327,7 @@ export async function recordLoginLog(
 export function subscribeLoginLogs(
   onData: (logs: LoginLogRecord[]) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'loginLogs'), orderBy('createdAt', 'desc'));
+  const q = query(collection(db, 'loginLogs'), orderBy('createdAt', 'desc'), limit(500));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -2514,6 +2514,7 @@ function mapSalesContract(id: string, data: Record<string, unknown>): SalesContr
     reviewedBy: normalizeEmail(String(data.reviewedBy ?? '')),
     reviewedAt: (data.reviewedAt as SalesContractRecord['reviewedAt']) ?? null,
     reviewNote: String(data.reviewNote ?? ''),
+    autoIssuedByVideoId: data.autoIssuedByVideoId ? String(data.autoIssuedByVideoId) : undefined,
     createdAt: (data.createdAt as SalesContractRecord['createdAt']) ?? null,
     updatedAt: (data.updatedAt as SalesContractRecord['updatedAt']) ?? null,
   };
@@ -2705,6 +2706,99 @@ export async function shareSalesContracts(
   }
 
   return { sent, updated, skippedAlreadySigned, invalid };
+}
+
+/**
+ * Automatically issues a Sales Contractor Agreement (`status: 'invited'`) for a verified
+ * Sales Team learner strictly AFTER passing a certificate-attached video.
+ * Idempotent: skips creation if a contract record already exists for the learner.
+ */
+export async function autoIssueSalesContractOnCertificatePass(
+  user: User,
+  qualifyingVideo: TrainingVideo,
+): Promise<{ created: boolean; alreadyExists: boolean; contractRefNo: string }> {
+  if (!user.email) {
+    return { created: false, alreadyExists: false, contractRefNo: '' };
+  }
+  if (
+    qualifyingVideo.certificateTrigger !== 'preliminary' &&
+    qualifyingVideo.certificateTrigger !== 'course_completion'
+  ) {
+    return { created: false, alreadyExists: false, contractRefNo: '' };
+  }
+
+  const email = normalizeEmail(user.email);
+  if (!isValidEmail(email)) {
+    return { created: false, alreadyExists: false, contractRefNo: '' };
+  }
+
+  const path = `salesContracts/${email}`;
+  const ref = doc(db, 'salesContracts', email);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      return {
+        created: false,
+        alreadyExists: true,
+        contractRefNo: String(existing.data().contractRefNo ?? ''),
+      };
+    }
+
+    const contractRefNo = generateContractRefNo();
+    const invitedNote = `Auto-issued after passing certificate module: ${qualifyingVideo.title}`.slice(
+      0,
+      BLUEPRINT_LIMITS.CONTRACT_NOTE_MAX,
+    );
+
+    await setDoc(ref, {
+      email,
+      uid: '',
+      status: 'invited',
+      contractRefNo,
+      invitedBy: 'admin@racforge.com',
+      invitedNote,
+      trainingDeadline: '',
+      fullName: '',
+      phone: '',
+      countryType: 'india',
+      countryName: 'India',
+      address: '',
+      nationalIdNumber: '',
+      paymentMethod: '',
+      gbpBusinessName: '',
+      profilePhotoDataUrl: '',
+      acceptedClauses: [],
+      signatureDataUrl: '',
+      submittedAt: null,
+      reviewedBy: '',
+      reviewedAt: null,
+      reviewNote: '',
+      autoIssuedByVideoId: qualifyingVideo.id,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    void recordAutoBackup({
+      scope: 'learner',
+      collectionName: 'salesContracts',
+      documentId: email,
+      action: 'create',
+      summary: `Auto-issued Sales Contract (${contractRefNo}) after certificate pass: ${qualifyingVideo.title}`,
+      payload: {
+        email,
+        contractRefNo,
+        status: 'invited',
+        invitedBy: 'admin@racforge.com',
+        autoIssuedByVideoId: qualifyingVideo.id,
+      },
+      actorUid: user.uid,
+      actorEmail: email,
+    });
+
+    return { created: true, alreadyExists: false, contractRefNo };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
 }
 
 export async function submitSalesContract(
@@ -2916,7 +3010,7 @@ export async function deleteSalesContract(
 export function subscribeAllSalesContracts(
   onData: (contracts: SalesContractRecord[]) => void,
 ): Unsubscribe {
-  const q = query(collection(db, 'salesContracts'));
+  const q = query(collection(db, 'salesContracts'), limit(500));
   return onSnapshot(
     q,
     (snapshot) => {

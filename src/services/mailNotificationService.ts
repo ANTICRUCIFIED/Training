@@ -3,7 +3,9 @@ import type { TrackSegment } from '../types';
 import {
   buildAccessRequestDeclinedEmail,
   buildAccessRevokedEmail,
+  buildAdminRoleUpdatedEmail,
   buildNewModuleAssignedEmail,
+  buildOverdueTrainingReminderEmail,
   buildPortalInvitationEmail,
   buildSalesContractApprovedEmail,
   buildSalesContractChangesRequestedEmail,
@@ -255,6 +257,35 @@ export async function sendSalesContractChangesRequestedEmail(params: {
   });
 }
 
+export async function sendAdminRoleUpdatedEmail(params: {
+  toEmail: string;
+  action: 'granted' | 'revoked';
+}): Promise<TrainingNotificationResult> {
+  const built = buildAdminRoleUpdatedEmail(params);
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: params.toEmail.split('@')[0] || 'Administrator',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
+export async function sendOverdueTrainingReminderEmail(params: {
+  toEmail: string;
+  learnerName?: string;
+  videoTitle: string;
+  trackLabel: string;
+  dueSince: string;
+}): Promise<TrainingNotificationResult> {
+  const built = buildOverdueTrainingReminderEmail(params);
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: (params.learnerName ?? '').trim() || params.toEmail.split('@')[0] || 'Trainee',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
 export type LearnerLifecycleEmailPayload =
   | {
       eventType: 'signup_request_received';
@@ -264,11 +295,19 @@ export type LearnerLifecycleEmailPayload =
   | {
       eventType: 'first_login_profile_completed';
       learnerName: string;
+      teamRole?: string;
       phone: string;
       country: string;
       nationalIdNumber: string;
       address: string;
       preferredPaymentMethod?: string;
+      dedupeKey?: string;
+    }
+  | {
+      eventType: 'sales_contract_auto_invited';
+      learnerName: string;
+      contractRefNo: string;
+      videoTitle?: string;
       dedupeKey?: string;
     }
   | {
@@ -301,6 +340,14 @@ export type LearnerLifecycleEmailPayload =
       roleTitle?: string;
       courseTitle?: string;
       videoTitle?: string;
+      dedupeKey?: string;
+    }
+  | {
+      eventType: 'training_overdue_reminder';
+      learnerName: string;
+      videoTitle: string;
+      trackLabel: string;
+      dueSince: string;
       dedupeKey?: string;
     };
 
@@ -385,6 +432,7 @@ export async function sendLearnerLifecycleEmail(
 export interface AdminAlertPayload {
   eventType: AdminAlertEventType;
   learnerName?: string;
+  teamRole?: string;
   note?: string;
   phone?: string;
   country?: string;
@@ -399,14 +447,15 @@ export interface AdminAlertPayload {
   issueDate?: string;
   roleTitle?: string;
   videoTitle?: string;
+  dueSince?: string;
   alertLabel?: string;
   alertDetails?: string;
   dedupeKey?: string;
 }
 
 /**
- * Triggers a server-rendered administrator alert email sent to sankhyayan@gmail.com
- * and racforge@gmail.com via /api/mail/admin-alert. Non-blocking; respects dedupeKey.
+ * Triggers a server-rendered administrator alert email sent exclusively to
+ * admin@racforge.com via /api/mail/admin-alert. Non-blocking; respects dedupeKey.
  */
 export async function sendAdminAlertEmail(
   payload: AdminAlertPayload,
