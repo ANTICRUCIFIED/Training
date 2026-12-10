@@ -47,6 +47,7 @@ import {
   type OnboardingStage,
   type PdfResource,
   type QuizQuestion,
+  type SalesContractRecord,
   type Segment,
   type TeamAccessRecord,
   type TrackOrdersMap,
@@ -66,6 +67,7 @@ import {
 interface VideoUploadManagerProps {
   videos: TrainingVideo[];
   teamAccessList: TeamAccessRecord[];
+  salesContracts?: SalesContractRecord[];
   adminUid: string;
 }
 
@@ -131,6 +133,7 @@ function getNextOrderForTrack(
 export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   videos,
   teamAccessList,
+  salesContracts = [],
   adminUid,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -590,6 +593,55 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
         { audiences: payload.audiences, customEmails: payload.customEmails },
         teamAccessList,
       );
+
+      // For After-Onboarding videos, only email Sales BDMs who have signed their Sales Contractor Agreement.
+      // Unsigned Sales BDMs automatically receive their After-Onboarding unlocked modules email right after signing.
+      let emailNotificationTargets = targetEmails;
+      let heldBackUnsignedSalesCount = 0;
+      if (wasNewVideo && payload.onboardingStage === 'post_onboarding') {
+        const signedSalesContractEmails = new Set(
+          salesContracts
+            .filter((c) => c.status === 'submitted' || c.status === 'approved')
+            .map((c) => normalizeEmail(c.email)),
+        );
+        const memberByEmail = new Map<string, TeamAccessRecord>();
+        for (const member of teamAccessList) {
+          const norm = normalizeEmail(member.email);
+          if (norm) memberByEmail.set(norm, member);
+        }
+        const customEmailSet = new Set(payload.customEmails.map((e) => normalizeEmail(e)));
+
+        emailNotificationTargets = targetEmails.filter((email) => {
+          const norm = normalizeEmail(email);
+          if (customEmailSet.has(norm)) return true;
+          const member = memberByEmail.get(norm);
+          const eligibleViaOps = Boolean(
+            payload.audiences.includes('operations') && member?.operationsAccess,
+          );
+          const eligibleViaCustom = Boolean(
+            payload.audiences.includes('custom') && member?.customAccess,
+          );
+          if (eligibleViaOps || eligibleViaCustom) return true;
+
+          const eligibleViaSales = Boolean(
+            payload.audiences.includes('sales') && member?.salesAccess,
+          );
+          if (eligibleViaSales) {
+            if (signedSalesContractEmails.has(norm)) return true;
+            heldBackUnsignedSalesCount += 1;
+            return false;
+          }
+          return true;
+        });
+
+        if (heldBackUnsignedSalesCount > 0) {
+          setFormMessage({
+            type: 'success',
+            text: `Published "${payload.title}" (${formatStageLabel(payload.onboardingStage)}). Notified ${emailNotificationTargets.length} eligible learner(s); ${heldBackUnsignedSalesCount} unsigned Sales BDM(s) will be notified automatically after signing their contract.`,
+          });
+        }
+      }
+
       resetForm();
 
       if (targetEmails.length > 0) {
@@ -598,9 +650,9 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           emails: targetEmails,
           accessToken: getCachedDriveAccessToken(),
         });
-        if (wasNewVideo) {
+        if (wasNewVideo && emailNotificationTargets.length > 0) {
           void Promise.allSettled(
-            targetEmails.map((email) =>
+            emailNotificationTargets.map((email) =>
               sendNewModuleAssignedEmail({
                 toEmail: email,
                 videoTitle: payload.title,

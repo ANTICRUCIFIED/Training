@@ -44,6 +44,7 @@ import {
   recordLoginLog,
   resolveUserAccess,
   sortTrainingVideos,
+  sortTrainingVideosForTrack,
   subscribeAccessRequests,
   subscribeAdminsList,
   subscribeAllProgress,
@@ -1704,6 +1705,12 @@ function TrainingWorkspace() {
               user={user}
               contract={mySalesContract}
               userProfile={myUserProfile}
+              salesPostOnboardingVideos={sortTrainingVideosForTrack(
+                videos.filter(
+                  (v) => v.audiences.includes('sales') && v.onboardingStage === 'post_onboarding',
+                ),
+                'sales',
+              )}
               onGoToSalesTrack={access.salesAccess ? () => setActiveTab('sales') : undefined}
             />
           )}
@@ -1712,6 +1719,7 @@ function TrainingWorkspace() {
             <VideoUploadManager
               videos={videos}
               teamAccessList={teamAccessList}
+              salesContracts={allSalesContracts}
               adminUid={user.uid}
             />
           )}

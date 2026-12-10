@@ -27,6 +27,7 @@ import {
   BLUEPRINT_LIMITS,
   type ContractCountryType,
   type SalesContractRecord,
+  type TrainingVideo,
   type UserProfileRecord,
 } from '../types';
 import {
@@ -37,6 +38,10 @@ import {
   compressImageFileToDataUrl,
   getContractClausesForCountry,
 } from '../utils/contractTerms';
+import {
+  formatDueTimestamp,
+  VIDEO_COMPLETION_WINDOW_MS,
+} from '../utils/trainingDeadlines';
 import { RAC_FORGE_LOGO_PATH } from './BrandMark';
 import {
   ATUL_SIGNATURE_PATH,
@@ -50,6 +55,7 @@ interface SalesContractFormProps {
   user: User;
   contract: SalesContractRecord | null;
   userProfile?: UserProfileRecord | null;
+  salesPostOnboardingVideos?: TrainingVideo[];
   onGoToSalesTrack?: () => void;
 }
 
@@ -74,6 +80,7 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
   user,
   contract,
   userProfile,
+  salesPostOnboardingVideos = [],
   onGoToSalesTrack,
 }) => {
   const [step, setStep] = useState<ContractStep>(1);
@@ -351,8 +358,26 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
         contractRefNo: contract?.contractRefNo ?? '',
       });
 
+      if (salesPostOnboardingVideos.length > 0) {
+        const now = Date.now();
+        const unlockedPostModules = salesPostOnboardingVideos.slice(0, 15).map((v, idx) => ({
+          title: v.title,
+          stageLabel: 'After Onboarding',
+          dueText: formatDueTimestamp(now + (idx + 1) * VIDEO_COMPLETION_WINDOW_MS),
+          statusText: idx === 0 ? 'Unlocked Now (24h window)' : 'Upcoming (Unlocks next)',
+        }));
+        void sendLearnerLifecycleEmail({
+          eventType: 'upcoming_due_modules_reminder',
+          learnerName: fullName.trim(),
+          trackLabel: 'Sales Team (BDM)',
+          reason: 'after_onboarding_unlocked',
+          modules: unlockedPostModules,
+          dedupeKey: `post_onboarding_unlocked_${user.uid}_${resolvedRefNo}`,
+        });
+      }
+
       setSuccessMsg(
-        'Your Sales Contractor Agreement has been signed and submitted for administrator approval. After-Onboarding training videos are now unlocked.',
+        'Your Sales Contractor Agreement has been signed and submitted for administrator approval. After-Onboarding training videos are now unlocked and your upcoming schedule has been emailed.',
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to submit signed contract.');

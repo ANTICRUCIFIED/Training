@@ -11,12 +11,17 @@ import {
   buildSalesContractChangesRequestedEmail,
   buildSalesContractInvitedEmail,
   buildTraineeWelcomeEmail,
+  buildUpcomingDueModulesEmail,
   escapeHtml,
   TRAINING_MAIL_SENDER,
   TRAINING_PORTAL_URL,
   wrapBrandedEmail,
   type AdminAlertEventType,
+  type UpcomingDueModuleItem,
+  type UpcomingDueReminderReason,
 } from '../utils/brandedEmailTemplate';
+
+export type { UpcomingDueModuleItem, UpcomingDueReminderReason };
 
 export { escapeHtml, TRAINING_MAIL_SENDER, TRAINING_PORTAL_URL, wrapBrandedEmail };
 
@@ -286,6 +291,22 @@ export async function sendOverdueTrainingReminderEmail(params: {
   });
 }
 
+export async function sendUpcomingDueModulesReminderEmail(params: {
+  toEmail: string;
+  learnerName?: string;
+  trackLabel: string;
+  reason?: UpcomingDueReminderReason;
+  modules: UpcomingDueModuleItem[];
+}): Promise<TrainingNotificationResult> {
+  const built = buildUpcomingDueModulesEmail(params);
+  return sendTrainingNotification({
+    to_email: params.toEmail,
+    to_name: (params.learnerName ?? '').trim() || params.toEmail.split('@')[0] || 'Trainee',
+    subject: built.subject,
+    html_body: built.html,
+  });
+}
+
 export type LearnerLifecycleEmailPayload =
   | {
       eventType: 'signup_request_received';
@@ -348,6 +369,14 @@ export type LearnerLifecycleEmailPayload =
       videoTitle: string;
       trackLabel: string;
       dueSince: string;
+      dedupeKey?: string;
+    }
+  | {
+      eventType: 'upcoming_due_modules_reminder';
+      learnerName: string;
+      trackLabel: string;
+      reason?: UpcomingDueReminderReason;
+      modules: UpcomingDueModuleItem[];
       dedupeKey?: string;
     };
 

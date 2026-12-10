@@ -14,12 +14,15 @@ import {
   FileText,
   HelpCircle,
   Lock,
+  Maximize2,
   MessageSquareText,
+  Pause,
   Play,
   RotateCcw,
   ShieldAlert,
   VideoOff,
   Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -67,6 +70,7 @@ import {
   formatDeadlineDuration,
   formatDueTimestamp,
   resolveLearnerClockAnchorMs,
+  VIDEO_COMPLETION_WINDOW_MS,
 } from '../utils/trainingDeadlines';
 import { formatStageLabel } from './VideoUploadManager';
 
@@ -86,6 +90,39 @@ interface TrainingTrackViewProps {
 
 type VideoViewStage = 'watch' | 'quiz';
 type StreamMode = 'loading' | 'native' | 'drive_embed';
+
+const DRIVE_EMBED_MIN_WATCH_SECONDS = 60;
+
+const formatMediaClock = (seconds: number): string => {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+};
+
+const getVideoWatchedStorageKey = (uid: string, videoId: string): string =>
+  `racforge_video_watched_${uid}_${videoId}`;
+
+const readVideoWatchedFlag = (uid: string, videoId: string): boolean => {
+  try {
+    return window.localStorage.getItem(getVideoWatchedStorageKey(uid, videoId)) === '1';
+  } catch {
+    return false;
+  }
+};
+
+const writeVideoWatchedFlag = (uid: string, videoId: string): void => {
+  try {
+    window.localStorage.setItem(getVideoWatchedStorageKey(uid, videoId), '1');
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+};
 
 export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   track,
@@ -115,6 +152,16 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const [directStreamUrl, setDirectStreamUrl] = useState<string | null>(null);
   const [autoplayMuted, setAutoplayMuted] = useState<boolean>(false);
 
+  // Strict non-forwardable playback & full-watch completion gate state
+  const [videoDuration, setVideoDuration] = useState<number>(0);
+  const [currentPlaybackTime, setCurrentPlaybackTime] = useState<number>(0);
+  const [maxWatchedTime, setMaxWatchedTime] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [videoFullyWatched, setVideoFullyWatched] = useState<boolean>(false);
+  const [forwardBlockedNotice, setForwardBlockedNotice] = useState<string | null>(null);
+  const [driveEmbedWatchSeconds, setDriveEmbedWatchSeconds] = useState<number>(0);
+
   const [adminUnlockAll, setAdminUnlockAll] = useState<boolean>(false);
   // Strictly hide internal admin metadata ("Before Onboarding", "#4") by default — learners never see it
   const [showAdminTags, setShowAdminTags] = useState<boolean>(false);
@@ -143,7 +190,11 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const [cameraRetryNonce, setCameraRetryNonce] = useState<number>(0);
 
   const mainStageRef = useRef<HTMLDivElement | null>(null);
+  const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
+  const maxWatchedTimeRef = useRef<number>(0);
+  const lastSafeTimeRef = useRef<number>(0);
+  const forwardNoticeTimerRef = useRef<number | null>(null);
   const proctorVideoRef = useRef<HTMLVideoElement | null>(null);
   const warningTimerRef = useRef<number | null>(null);
   const lastLoggedEventAtRef = useRef<Record<string, number>>({});
@@ -230,6 +281,68 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     });
   }, [isAdmin, overdueVideos, deadlineMap, track, learnerDisplayName, user.uid]);
 
+  const dueSoonVideos = useMemo(
+    () =>
+      isAdmin && adminUnlockAll
+        ? []
+        : trackVideos.filter((v) => deadlineMap[v.id]?.state === 'due_soon'),
+    [trackVideos, deadlineMap, isAdmin, adminUnlockAll],
+  );
+
+  // Automated upcoming due modules email when an unlocked module enters the due-soon window (<=4h remaining).
+  // Strictly excludes After-Onboarding modules locked behind an unsigned Sales Contractor Agreement.
+  useEffect(() => {
+    if (isAdmin || dueSoonVideos.length === 0) return;
+    const firstDueSoon = dueSoonVideos[0];
+    const dl = deadlineMap[firstDueSoon.id];
+    if (!dl || dl.state !== 'due_soon' || dl.dueAtMs <= 0) return;
+
+    const eligiblePending = trackVideos.filter((v) => {
+      if (progressMap[v.id]?.passed) return false;
+      if (requiresSalesContractForPost && v.onboardingStage === 'post_onboarding' && !isSalesContractSigned) {
+        return false;
+      }
+      return deadlineMap[v.id]?.state !== 'locked_contract';
+    });
+    if (eligiblePending.length === 0) return;
+
+    const upcomingModules = eligiblePending.slice(0, 15).map((v) => {
+      const itemDl = deadlineMap[v.id];
+      const statusText =
+        itemDl?.state === 'due_soon'
+          ? `Due in ${formatDeadlineDuration(itemDl.remainingMs)}`
+          : itemDl?.state === 'on_track'
+            ? `Unlocked (${formatDeadlineDuration(itemDl.remainingMs)} left)`
+            : 'Upcoming (Sequential)';
+      return {
+        title: v.title,
+        stageLabel: formatStageLabel(v.onboardingStage),
+        dueText: itemDl?.dueAtMs ? formatDueTimestamp(itemDl.dueAtMs) : 'Within 24 hours',
+        statusText,
+      };
+    });
+
+    void sendLearnerLifecycleEmail({
+      eventType: 'upcoming_due_modules_reminder',
+      learnerName: learnerDisplayName,
+      trackLabel: getTeamDisplayLabel(track),
+      reason: 'due_soon',
+      modules: upcomingModules,
+      dedupeKey: `upcoming_due_soon_${user.uid}_${firstDueSoon.id}`,
+    });
+  }, [
+    isAdmin,
+    dueSoonVideos,
+    deadlineMap,
+    trackVideos,
+    progressMap,
+    requiresSalesContractForPost,
+    isSalesContractSigned,
+    track,
+    learnerDisplayName,
+    user.uid,
+  ]);
+
   // Determine unlocked status per module sequentially
   const unlockedMap = useMemo(() => {
     const map: Record<string, boolean> = {};
@@ -287,6 +400,9 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const activeVideo = activeVideoIndex >= 0 ? trackVideos[activeVideoIndex] : null;
   const activeProgress = activeVideo ? progressMap[activeVideo.id] : undefined;
   const activeDeadline = activeVideo ? deadlineMap[activeVideo.id] : undefined;
+  const isActivePassed = Boolean(quizResult ? quizResult.passed : activeProgress?.passed);
+  const enforceFullVideoWatch = !isAdmin && !isActivePassed;
+  const canStartQuestionnaire = !enforceFullVideoWatch || videoFullyWatched;
   const nextVideo =
     activeVideoIndex >= 0 && activeVideoIndex + 1 < trackVideos.length
       ? trackVideos[activeVideoIndex + 1]
@@ -298,7 +414,22 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       !isSalesContractSigned,
   );
 
-  // Reset sequential stage to 'watch' whenever the active video changes
+  const showForwardBlockedNotice = (message: string) => {
+    setForwardBlockedNotice(message);
+    if (forwardNoticeTimerRef.current) {
+      window.clearTimeout(forwardNoticeTimerRef.current);
+    }
+    forwardNoticeTimerRef.current = window.setTimeout(() => {
+      setForwardBlockedNotice(null);
+    }, 3200);
+  };
+
+  const markActiveVideoFullyWatched = (videoId: string) => {
+    setVideoFullyWatched(true);
+    writeVideoWatchedFlag(user.uid, videoId);
+  };
+
+  // Reset sequential stage & playback gate whenever the active video changes
   useEffect(() => {
     setViewStage('watch');
     setSelectedAnswers({});
@@ -306,7 +437,68 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     setQuizError(null);
     setEmailDispatchNote(null);
     setCompletionModalOpen(false);
-  }, [selectedVideoId]);
+    setVideoDuration(0);
+    setCurrentPlaybackTime(0);
+    setMaxWatchedTime(0);
+    setIsPlaying(false);
+    setIsMuted(false);
+    setForwardBlockedNotice(null);
+    setDriveEmbedWatchSeconds(0);
+    maxWatchedTimeRef.current = 0;
+    lastSafeTimeRef.current = 0;
+
+    if (selectedVideoId) {
+      const persistedWatched = readVideoWatchedFlag(user.uid, selectedVideoId);
+      setVideoFullyWatched(persistedWatched);
+    } else {
+      setVideoFullyWatched(false);
+    }
+
+    return () => {
+      if (forwardNoticeTimerRef.current) {
+        window.clearTimeout(forwardNoticeTimerRef.current);
+      }
+    };
+  }, [selectedVideoId, user.uid]);
+
+  // Fallback watch-time verification when a video plays via cross-origin Drive embed
+  useEffect(() => {
+    if (
+      !activeVideo ||
+      !enforceFullVideoWatch ||
+      videoFullyWatched ||
+      viewStage !== 'watch' ||
+      streamMode !== 'drive_embed'
+    ) {
+      return;
+    }
+
+    const existingSeconds = activeProgress?.watchSeconds ?? 0;
+    if (existingSeconds >= DRIVE_EMBED_MIN_WATCH_SECONDS) {
+      markActiveVideoFullyWatched(activeVideo.id);
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      setDriveEmbedWatchSeconds((prev) => {
+        const next = prev + 1;
+        if (next >= DRIVE_EMBED_MIN_WATCH_SECONDS) {
+          markActiveVideoFullyWatched(activeVideo.id);
+        }
+        return next;
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [
+    activeVideo?.id,
+    activeProgress?.watchSeconds,
+    enforceFullVideoWatch,
+    videoFullyWatched,
+    viewStage,
+    streamMode,
+  ]);
 
   // Resolve direct native HTML5 video stream; seamlessly fall back to embedded Drive player when needed (zero text screens)
   useEffect(() => {
@@ -342,21 +534,221 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const triggerAutoplay = () => {
     const el = videoElementRef.current;
     if (!el) return;
+    if (enforceFullVideoWatch && el.playbackRate > 1) {
+      el.playbackRate = 1;
+    }
     el.muted = false;
+    setIsMuted(false);
     const playPromise = el.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise
         .then(() => {
           setAutoplayMuted(false);
+          setIsPlaying(true);
         })
         .catch(() => {
           // Browser autoplay policy blocked unmuted playback — auto-play muted with 1-click Unmute
           el.muted = true;
+          setIsMuted(true);
           setAutoplayMuted(true);
           void el.play().catch(() => {
-            // Keep native controls ready if browser blocks all autoplay
+            setIsPlaying(false);
           });
         });
+    }
+  };
+
+  // Defense-in-depth native player handlers: strictly block seeking ahead & playback speed-up
+  const handleNativeLoadedMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const el = e.currentTarget;
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      setVideoDuration(el.duration);
+    }
+    if (enforceFullVideoWatch && el.playbackRate > 1) {
+      el.playbackRate = 1;
+    }
+  };
+
+  const handleNativeTimeUpdate = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const el = e.currentTarget;
+    const nowTime = el.currentTime;
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : videoDuration;
+    if (dur > 0 && dur !== videoDuration) {
+      setVideoDuration(dur);
+    }
+
+    if (enforceFullVideoWatch) {
+      if (el.playbackRate > 1) {
+        el.playbackRate = 1;
+        showForwardBlockedNotice('Fast playback is disabled — please watch at 1x speed.');
+      }
+
+      // Guard against any forward jump beyond the furthest legitimately watched timestamp
+      if (nowTime > maxWatchedTimeRef.current + 1.5) {
+        const safeTime = maxWatchedTimeRef.current;
+        el.currentTime = safeTime;
+        lastSafeTimeRef.current = safeTime;
+        setCurrentPlaybackTime(safeTime);
+        showForwardBlockedNotice('Forwarding is disabled — please watch the full video.');
+        return;
+      }
+
+      const delta = nowTime - lastSafeTimeRef.current;
+      if (delta >= 0 && delta <= 1.75 && nowTime > maxWatchedTimeRef.current) {
+        maxWatchedTimeRef.current = nowTime;
+      }
+
+      lastSafeTimeRef.current = nowTime;
+      setCurrentPlaybackTime(nowTime);
+      setMaxWatchedTime(maxWatchedTimeRef.current);
+
+      if (
+        activeVideo &&
+        !videoFullyWatched &&
+        dur > 0 &&
+        maxWatchedTimeRef.current >= Math.max(0, dur - 1.5)
+      ) {
+        markActiveVideoFullyWatched(activeVideo.id);
+      }
+      return;
+    }
+
+    lastSafeTimeRef.current = nowTime;
+    if (nowTime > maxWatchedTimeRef.current) {
+      maxWatchedTimeRef.current = nowTime;
+      setMaxWatchedTime(nowTime);
+    }
+    setCurrentPlaybackTime(nowTime);
+  };
+
+  const handleNativeSeeking = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const el = e.currentTarget;
+    if (enforceFullVideoWatch && el.currentTime > maxWatchedTimeRef.current + 0.5) {
+      const safeTime = maxWatchedTimeRef.current;
+      el.currentTime = safeTime;
+      lastSafeTimeRef.current = safeTime;
+      setCurrentPlaybackTime(safeTime);
+      showForwardBlockedNotice('Forwarding is disabled — you can only rewind watched parts.');
+      return;
+    }
+    lastSafeTimeRef.current = el.currentTime;
+    setCurrentPlaybackTime(el.currentTime);
+  };
+
+  const handleNativeRateChange = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const el = e.currentTarget;
+    if (enforceFullVideoWatch && el.playbackRate > 1) {
+      el.playbackRate = 1;
+      showForwardBlockedNotice('Fast playback is disabled — please watch at normal 1x speed.');
+    }
+  };
+
+  const handleNativeEnded = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const el = e.currentTarget;
+    setIsPlaying(false);
+    if (!activeVideo) return;
+
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : videoDuration;
+    if (enforceFullVideoWatch && dur > 0 && maxWatchedTimeRef.current < Math.max(0, dur - 2.0)) {
+      const safeTime = maxWatchedTimeRef.current;
+      el.currentTime = safeTime;
+      lastSafeTimeRef.current = safeTime;
+      setCurrentPlaybackTime(safeTime);
+      showForwardBlockedNotice('Please watch the complete video without forwarding.');
+      return;
+    }
+
+    if (dur > 0) {
+      maxWatchedTimeRef.current = dur;
+      setMaxWatchedTime(dur);
+      setCurrentPlaybackTime(dur);
+    }
+    markActiveVideoFullyWatched(activeVideo.id);
+  };
+
+  const handleTogglePlayPause = () => {
+    const el = videoElementRef.current;
+    if (!el) return;
+    if (el.paused) {
+      if (enforceFullVideoWatch && el.playbackRate > 1) {
+        el.playbackRate = 1;
+      }
+      void el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  };
+
+  const handleRewindTenSeconds = () => {
+    const el = videoElementRef.current;
+    if (!el) return;
+    const target = Math.max(0, el.currentTime - 10);
+    el.currentTime = target;
+    lastSafeTimeRef.current = target;
+    setCurrentPlaybackTime(target);
+  };
+
+  const handleProgressBarClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const el = videoElementRef.current;
+    if (!el || videoDuration <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const targetTime = ratio * videoDuration;
+
+    if (enforceFullVideoWatch && targetTime > maxWatchedTimeRef.current + 0.25) {
+      showForwardBlockedNotice('Forwarding is disabled — please watch the video in full.');
+      return;
+    }
+
+    el.currentTime = targetTime;
+    lastSafeTimeRef.current = targetTime;
+    setCurrentPlaybackTime(targetTime);
+  };
+
+  const handleToggleMute = () => {
+    const el = videoElementRef.current;
+    if (!el) return;
+    const nextMuted = !el.muted;
+    el.muted = nextMuted;
+    setIsMuted(nextMuted);
+    if (!nextMuted) {
+      setAutoplayMuted(false);
+    }
+  };
+
+  const handleToggleFullscreen = () => {
+    const container = playerContainerRef.current;
+    if (!container) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else if (typeof container.requestFullscreen === 'function') {
+      void container.requestFullscreen().catch(() => {});
+    }
+  };
+
+  const handlePlayerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!enforceFullVideoWatch || streamMode !== 'native') return;
+    const key = e.key;
+    if (
+      key === 'ArrowRight' ||
+      key === 'End' ||
+      key === 'MediaFastForward' ||
+      key === '>' ||
+      key.toLowerCase() === 'l'
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      showForwardBlockedNotice('Forwarding is disabled — please watch the full video.');
+      return;
+    }
+    if (key === 'ArrowLeft') {
+      e.preventDefault();
+      handleRewindTenSeconds();
+      return;
+    }
+    if (key === ' ' || key.toLowerCase() === 'k') {
+      e.preventDefault();
+      handleTogglePlayPause();
     }
   };
 
@@ -931,8 +1323,6 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         activeVideo.completionPopupTrigger === 'both'),
   );
 
-  const isActivePassed = Boolean(quizResult ? quizResult.passed : activeProgress?.passed);
-
   const activeCertificateKind =
     activeVideo && activeVideo.certificateTrigger !== 'none'
       ? activeVideo.certificateTrigger
@@ -1101,6 +1491,61 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       await triggerPostCertificateSalesContract();
     }
 
+    // 4. Notify learner about their next unlocked & upcoming due modules (strictly excluding contract-locked After-Onboarding videos)
+    const passedIdx = trackVideos.findIndex((v) => v.id === video.id);
+    const nextSequentialVideo =
+      passedIdx >= 0 && passedIdx + 1 < trackVideos.length ? trackVideos[passedIdx + 1] : null;
+    const nextIsLockedByContract = Boolean(
+      nextSequentialVideo &&
+        requiresSalesContractForPost &&
+        nextSequentialVideo.onboardingStage === 'post_onboarding' &&
+        !isSalesContractSigned,
+    );
+
+    if (
+      !isAdmin &&
+      nextSequentialVideo &&
+      !progressMap[nextSequentialVideo.id]?.passed &&
+      !nextIsLockedByContract
+    ) {
+      const now = Date.now();
+      const remainingEligible = trackVideos
+        .slice(passedIdx + 1)
+        .filter((v) => {
+          if (progressMap[v.id]?.passed) return false;
+          if (
+            requiresSalesContractForPost &&
+            v.onboardingStage === 'post_onboarding' &&
+            !isSalesContractSigned
+          ) {
+            return false;
+          }
+          return true;
+        })
+        .slice(0, 15);
+
+      if (remainingEligible.length > 0) {
+        const upcomingPayload = remainingEligible.map((v, idx) => ({
+          title: v.title,
+          stageLabel: formatStageLabel(v.onboardingStage),
+          dueText: formatDueTimestamp(now + (idx + 1) * VIDEO_COMPLETION_WINDOW_MS),
+          statusText: idx === 0 ? 'Unlocked Now (24h window)' : 'Upcoming (Unlocks next)',
+        }));
+
+        const upcomingRes = await sendLearnerLifecycleEmail({
+          eventType: 'upcoming_due_modules_reminder',
+          learnerName: learnerDisplayName,
+          trackLabel: getTeamDisplayLabel(track),
+          reason: 'next_module_unlocked',
+          modules: upcomingPayload,
+          dedupeKey: `upcoming_unlocked_${user.uid}_${nextSequentialVideo.id}`,
+        });
+        if (upcomingRes.ok) {
+          dispatchedLabels.push('Upcoming Due Modules email');
+        }
+      }
+    }
+
     if (dispatchedLabels.length > 0) {
       setEmailDispatchNote(
         `Automated ${dispatchedLabels.join(' & ')} sent from admin@racforge.com to ${userEmail}.`,
@@ -1209,6 +1654,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
   const handleProceedToQuestionnaire = () => {
     if (!activeVideo) return;
+    if (enforceFullVideoWatch && !videoFullyWatched) {
+      showForwardBlockedNotice(
+        'Please watch the complete video without forwarding before starting the questionnaire.',
+      );
+      return;
+    }
     if (activeVideo.questions.length === 0) {
       setViewStage('quiz');
       void executeQuizSubmission();
@@ -1713,8 +2164,13 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     </div>
                   )}
 
-                {/* Seamless Video Player — Native Autoplay Stream or Clean Embedded Drive Player (Zero Blocking Text) */}
-                <div className="aspect-video w-full bg-slate-950 relative flex items-center justify-center overflow-hidden">
+                {/* Seamless Video Player — Non-Forwardable Native Stream or Embedded Drive Fallback */}
+                <div
+                  ref={playerContainerRef}
+                  tabIndex={0}
+                  onKeyDown={handlePlayerKeyDown}
+                  className="aspect-video w-full bg-slate-950 relative flex items-center justify-center overflow-hidden outline-none select-none"
+                >
                   {streamMode === 'loading' && (
                     <div className="w-8 h-8 rounded-full border-2 border-slate-700 border-t-teal-400 animate-spin" />
                   )}
@@ -1726,26 +2182,43 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                         key={activeVideo.id}
                         src={directStreamUrl}
                         autoPlay
-                        controls
-                        controlsList="nodownload"
+                        controls={!enforceFullVideoWatch}
+                        controlsList="nodownload noplaybackrate"
+                        disablePictureInPicture={enforceFullVideoWatch}
                         playsInline
                         preload="auto"
+                        onClick={enforceFullVideoWatch ? handleTogglePlayPause : undefined}
+                        onContextMenu={(e) => {
+                          if (enforceFullVideoWatch) e.preventDefault();
+                        }}
+                        onLoadedMetadata={handleNativeLoadedMetadata}
                         onLoadedData={triggerAutoplay}
+                        onPlay={() => setIsPlaying(true)}
+                        onPause={() => setIsPlaying(false)}
+                        onTimeUpdate={handleNativeTimeUpdate}
+                        onSeeking={handleNativeSeeking}
+                        onRateChange={handleNativeRateChange}
                         onVolumeChange={(e) => {
+                          const mutedNow = e.currentTarget.muted || e.currentTarget.volume === 0;
+                          setIsMuted(mutedNow);
                           if (!e.currentTarget.muted) {
                             setAutoplayMuted(false);
                           }
                         }}
-                        onEnded={() => {
-                          if (!isActivePassed) {
-                            handleProceedToQuestionnaire();
-                          }
-                        }}
+                        onEnded={handleNativeEnded}
                         onError={() => {
                           setStreamMode('drive_embed');
                         }}
-                        className="w-full h-full object-contain bg-black"
+                        className={`w-full h-full object-contain bg-black ${enforceFullVideoWatch ? 'cursor-pointer' : ''}`}
                       />
+
+                      {forwardBlockedNotice && (
+                        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[92%] px-3.5 py-2 rounded-lg bg-slate-950/95 border border-amber-400/40 text-amber-200 text-xs font-medium shadow-lg flex items-center gap-2 pointer-events-none">
+                          <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span>{forwardBlockedNotice}</span>
+                        </div>
+                      )}
+
                       {autoplayMuted && (
                         <button
                           type="button"
@@ -1755,13 +2228,136 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                               el.muted = false;
                               void el.play().catch(() => {});
                             }
+                            setIsMuted(false);
                             setAutoplayMuted(false);
                           }}
-                          className="absolute top-4 right-4 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D2C45]/95 border border-white/20 rounded-lg shadow-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
+                          className="absolute top-4 right-4 z-20 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D2C45]/95 border border-white/20 rounded-lg shadow-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
                         >
                           <Volume2 className="w-4 h-4 text-teal-300" />
                           <span>Unmute Audio</span>
                         </button>
+                      )}
+
+                      {/* Custom Non-Forwardable Controls for Learners Before Passing */}
+                      {enforceFullVideoWatch && (
+                        <div className="absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/90 via-black/70 to-transparent px-3 sm:px-4 pt-6 pb-2.5 space-y-2">
+                          {/* Non-Forwardable Scrubber (Rewind allowed; forward jump blocked) */}
+                          <div
+                            role="slider"
+                            aria-label="Video progress (forwarding disabled)"
+                            aria-valuemin={0}
+                            aria-valuemax={Math.round(videoDuration)}
+                            aria-valuenow={Math.round(currentPlaybackTime)}
+                            onClick={handleProgressBarClick}
+                            className="group relative h-3 flex items-center cursor-pointer"
+                          >
+                            <div className="w-full h-1.5 bg-white/25 rounded-full overflow-hidden relative">
+                              <div
+                                className="absolute inset-y-0 left-0 bg-teal-400/45 rounded-full transition-all"
+                                style={{
+                                  width: `${
+                                    videoDuration > 0
+                                      ? Math.min(100, (maxWatchedTime / videoDuration) * 100)
+                                      : 0
+                                  }%`,
+                                }}
+                              />
+                              <div
+                                className="absolute inset-y-0 left-0 bg-teal-400 rounded-full"
+                                style={{
+                                  width: `${
+                                    videoDuration > 0
+                                      ? Math.min(100, (currentPlaybackTime / videoDuration) * 100)
+                                      : 0
+                                  }%`,
+                                }}
+                              />
+                            </div>
+                            <div
+                              className="w-3 h-3 rounded-full bg-white shadow border border-teal-500 absolute -translate-x-1/2 pointer-events-none"
+                              style={{
+                                left: `${
+                                  videoDuration > 0
+                                    ? Math.min(100, (currentPlaybackTime / videoDuration) * 100)
+                                    : 0
+                                }%`,
+                              }}
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 text-white">
+                            <div className="flex items-center gap-1.5 sm:gap-2">
+                              <button
+                                type="button"
+                                onClick={handleTogglePlayPause}
+                                aria-label={isPlaying ? 'Pause video' : 'Play video'}
+                                className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white/15 hover:bg-white/25 transition-colors cursor-pointer"
+                              >
+                                {isPlaying ? (
+                                  <Pause className="w-4 h-4" />
+                                ) : (
+                                  <Play className="w-4 h-4 ml-0.5" />
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={handleRewindTenSeconds}
+                                title="Rewind 10 seconds"
+                                aria-label="Rewind 10 seconds"
+                                className="inline-flex items-center gap-1 px-2.5 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium transition-colors cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">-10s</span>
+                              </button>
+
+                              <span className="font-mono text-[11px] sm:text-xs text-slate-200 tabular-nums ml-1">
+                                {formatMediaClock(currentPlaybackTime)} /{' '}
+                                {formatMediaClock(videoDuration)}
+                              </span>
+
+                              {videoFullyWatched ? (
+                                <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[11px] font-semibold">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>Watched</span>
+                                </span>
+                              ) : (
+                                <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 text-slate-200 text-[11px] font-medium tabular-nums">
+                                  <Lock className="w-3 h-3 text-teal-300" />
+                                  <span>
+                                    {videoDuration > 0
+                                      ? `${Math.min(100, Math.round((maxWatchedTime / videoDuration) * 100))}% watched · No Forwarding`
+                                      : 'No Forwarding'}
+                                  </span>
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={handleToggleMute}
+                                aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
+                                className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
+                              >
+                                {isMuted ? (
+                                  <VolumeX className="w-4 h-4 text-rose-300" />
+                                ) : (
+                                  <Volume2 className="w-4 h-4" />
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={handleToggleFullscreen}
+                                aria-label="Toggle fullscreen"
+                                className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
+                              >
+                                <Maximize2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
                       )}
                     </>
                   )}
@@ -1838,10 +2434,49 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                   </div>
                 )}
 
-                {/* Sequential Next Step Action Bar: Proceeds to Questionnaire in the same window */}
+                {/* Sequential Next Step Action Bar: Proceeds to Questionnaire only once fully watched */}
                 <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
                   <div className="text-xs text-slate-600">
-                    {activeVideo.questions.length > 0 ? (
+                    {!canStartQuestionnaire ? (
+                      <span className="inline-flex items-center gap-1.5 text-slate-700">
+                        <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>
+                          Watch the full video without forwarding to unlock{' '}
+                          {activeVideo.questions.length > 0 ? (
+                            <>
+                              the{' '}
+                              <strong className="text-slate-900">
+                                {activeVideo.questions.length}-question assessment
+                              </strong>
+                            </>
+                          ) : (
+                            'completion'
+                          )}
+                          {streamMode === 'native' && videoDuration > 0 && (
+                            <span className="ml-1.5 font-mono font-semibold text-[#1F6E82] tabular-nums">
+                              ({Math.min(100, Math.round((maxWatchedTime / videoDuration) * 100))}%
+                              watched)
+                            </span>
+                          )}
+                          {streamMode === 'drive_embed' && (
+                            <span className="ml-1.5 font-mono font-semibold text-[#1F6E82] tabular-nums">
+                              ({Math.min(driveEmbedWatchSeconds, DRIVE_EMBED_MIN_WATCH_SECONDS)}s /{' '}
+                              {DRIVE_EMBED_MIN_WATCH_SECONDS}s verified)
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                    ) : enforceFullVideoWatch && videoFullyWatched ? (
+                      <span className="inline-flex items-center gap-1.5 text-emerald-800 font-medium">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>
+                          Video watched in full! You can now start{' '}
+                          {activeVideo.questions.length > 0
+                            ? `the ${activeVideo.questions.length}-question assessment to unlock the next video.`
+                            : 'and complete this module.'}
+                        </span>
+                      </span>
+                    ) : activeVideo.questions.length > 0 ? (
                       <span>
                         Finished watching? Proceed to the{' '}
                         <strong className="text-slate-900">
@@ -1856,7 +2491,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
                     {activeShowsWatchPopupButton && (
                       <button
                         type="button"
@@ -1884,10 +2519,22 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={submittingQuiz}
+                      disabled={submittingQuiz || !canStartQuestionnaire}
                       onClick={handleProceedToQuestionnaire}
-                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#133b5c] disabled:opacity-60 transition-colors whitespace-normal sm:whitespace-nowrap text-center cursor-pointer w-full sm:w-auto"
+                      title={
+                        !canStartQuestionnaire
+                          ? 'Watch the entire video without forwarding to activate this button'
+                          : undefined
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold rounded-lg transition-colors whitespace-normal sm:whitespace-nowrap text-center w-full sm:w-auto ${
+                        !canStartQuestionnaire
+                          ? 'bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed'
+                          : enforceFullVideoWatch && videoFullyWatched
+                            ? 'text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 cursor-pointer'
+                            : 'text-white bg-[#0D2C45] hover:bg-[#133b5c] disabled:opacity-60 cursor-pointer'
+                      }`}
                     >
+                      {!canStartQuestionnaire && <Lock className="w-3.5 h-3.5 shrink-0" />}
                       <span>
                         {submittingQuiz
                           ? 'Saving...'
@@ -1899,7 +2546,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                               ? 'Completed'
                               : 'Finished Watching — Complete Video'}
                       </span>
-                      <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                      {canStartQuestionnaire && <ArrowRight className="w-3.5 h-3.5 shrink-0" />}
                     </button>
                   </div>
                 </div>

@@ -986,6 +986,117 @@ export function buildOverdueTrainingReminderEmail(params: {
   };
 }
 
+export interface UpcomingDueModuleItem {
+  title: string;
+  stageLabel: string;
+  dueText: string;
+  statusText: string;
+}
+
+export type UpcomingDueReminderReason =
+  | 'due_soon'
+  | 'next_module_unlocked'
+  | 'after_onboarding_unlocked'
+  | 'admin_reminder';
+
+export function buildUpcomingDueModulesEmail(params: {
+  learnerName?: string;
+  toEmail: string;
+  trackLabel: string;
+  reason?: UpcomingDueReminderReason;
+  modules: UpcomingDueModuleItem[];
+}): { subject: string; html: string } {
+  const safeName = escapeHtml(
+    (params.learnerName ?? '').trim() || params.toEmail.split('@')[0] || 'Trainee',
+  );
+  const safeTrack = escapeHtml(params.trackLabel.trim() || 'Training Program');
+  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+  const reason: UpcomingDueReminderReason = params.reason ?? 'due_soon';
+  const items = params.modules.slice(0, 15);
+  const firstModule = items[0];
+
+  const headline =
+    reason === 'after_onboarding_unlocked'
+      ? 'After-Onboarding Training Modules Unlocked'
+      : reason === 'next_module_unlocked'
+        ? 'Next Training Module Unlocked & Due Within 24 Hours'
+        : reason === 'admin_reminder'
+          ? 'Upcoming Due Training Modules Reminder'
+          : 'Action Required: Upcoming Training Module Due Soon';
+
+  const introText =
+    reason === 'after_onboarding_unlocked'
+      ? `Thank you for signing and submitting your Sales Contractor Agreement. Your <strong>After-Onboarding</strong> training modules in the <strong>${safeTrack}</strong> track are now unlocked and ready for completion within their 24-hour sequential windows.`
+      : reason === 'next_module_unlocked'
+        ? `Great progress! Passing your previous assessment has unlocked your next sequential training module in the <strong>${safeTrack}</strong> track. Please review your upcoming due schedule below.`
+        : `This is an automated reminder of your upcoming due training modules in the <strong>${safeTrack}</strong> track. Each unlocked module must be watched and passed within its 24-hour completion window to stay on schedule.`;
+
+  const rowsHtml = items
+    .map((item, idx) => {
+      const bg = idx === 0 ? '#f0f9ff' : idx % 2 === 1 ? '#f8fafc' : '#ffffff';
+      return `
+        <tr style="background-color:${bg};">
+          <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#0f172a;font-weight:${idx === 0 ? '700' : '600'};">
+            ${escapeHtml(item.title)}
+          </td>
+          <td style="padding:10px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#475569;white-space:nowrap;">
+            ${escapeHtml(item.stageLabel)}
+          </td>
+          <td style="padding:10px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#0D2C45;font-family:Courier,monospace;white-space:nowrap;">
+            ${escapeHtml(item.dueText)}
+          </td>
+          <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-size:12px;color:${idx === 0 ? '#0369a1' : '#475569'};font-weight:600;white-space:nowrap;">
+            ${escapeHtml(item.statusText)}
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const bodyHtml = `
+    <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0D2C45;">${headline}</h1>
+    <p style="margin:0 0 14px;">Hello ${safeName},</p>
+    <p style="margin:0 0 16px;">${introText}</p>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;border-collapse:separate;">
+      <thead>
+        <tr style="background-color:#0D2C45;color:#ffffff;">
+          <th align="left" style="padding:10px 12px;font-size:11px;text-transform:uppercase;letter-spacing:0.5px;">Module</th>
+          <th align="left" style="padding:10px 10px;font-size:11px;text-transform:uppercase;letter-spacing:0.5px;">Stage</th>
+          <th align="left" style="padding:10px 10px;font-size:11px;text-transform:uppercase;letter-spacing:0.5px;">Due By</th>
+          <th align="left" style="padding:10px 12px;font-size:11px;text-transform:uppercase;letter-spacing:0.5px;">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rowsHtml}
+      </tbody>
+    </table>
+    <p style="margin:0 0 16px;font-size:13px;color:#475569;">
+      Please sign in to the RAC Forge Training Portal to watch your unlocked module and pass its assessment before the deadline expires.
+    </p>
+    <div style="margin:20px 0;">
+      <a href="${safePortal}" style="display:inline-block;background-color:#1F6E82;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Open Upcoming Training Modules</a>
+    </div>
+  `;
+
+  const subject =
+    reason === 'after_onboarding_unlocked'
+      ? `After-Onboarding Modules Unlocked (${items.length} Upcoming) — RAC Forge Training`
+      : reason === 'next_module_unlocked' && firstModule
+        ? `Next Module Unlocked (Due Within 24h): ${firstModule.title}`
+        : firstModule
+          ? `Upcoming Due Training Reminder: "${firstModule.title}" (${items.length} Pending)`
+          : 'Upcoming Due Training Modules Reminder — RAC Forge Training';
+
+  return {
+    subject,
+    html: wrapBrandedEmail({
+      bodyHtml,
+      portalLabel: 'TRAINING ACADEMY',
+      signOffName: 'RAC Forge Training Compliance Desk',
+    }),
+  };
+}
+
 export function buildAdminRoleUpdatedEmail(params: {
   toEmail: string;
   action: 'granted' | 'revoked';

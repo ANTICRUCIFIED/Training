@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  Clock,
   Download,
   Eye,
   FileSpreadsheet,
@@ -21,7 +22,10 @@ import {
   sortTrainingVideos,
   videoUsesCustomTrack,
 } from '../services/firestoreService';
-import { sendOverdueTrainingReminderEmail } from '../services/mailNotificationService';
+import {
+  sendOverdueTrainingReminderEmail,
+  sendUpcomingDueModulesReminderEmail,
+} from '../services/mailNotificationService';
 import type {
   AccessRequestRecord,
   EngagementEvent,
@@ -2333,6 +2337,62 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {selectedUserReport.assignedVideos.some(
+                  (d) => !d.passed && d.deadlineState !== 'locked_contract',
+                ) && (
+                  <button
+                    type="button"
+                    disabled={sendingReminderEmail === selectedUserReport.email}
+                    onClick={async () => {
+                      const eligiblePending = selectedUserReport.assignedVideos.filter(
+                        (d) => !d.passed && d.deadlineState !== 'locked_contract',
+                      );
+                      if (eligiblePending.length === 0) return;
+                      setSendingReminderEmail(selectedUserReport.email);
+                      setReminderFeedback(null);
+                      const trackParts: string[] = [];
+                      if (selectedUserReport.operationsAccess) trackParts.push('Operations Team');
+                      if (selectedUserReport.salesAccess) trackParts.push('Sales Team (BDM)');
+                      if (selectedUserReport.customAccess) trackParts.push('Custom Audience');
+                      const trackLabel = trackParts.join(' · ') || 'Assigned Training';
+                      const modules = eligiblePending.slice(0, 15).map((d) => ({
+                        title: d.video.title,
+                        stageLabel: formatStageLabel(d.video.onboardingStage),
+                        dueText: d.dueAtMs ? formatDueTimestamp(d.dueAtMs) : 'Within 24 hours',
+                        statusText: d.isOverdue
+                          ? `Overdue (${formatDeadlineDuration(d.overdueByMs)} late)`
+                          : d.deadlineState === 'due_soon'
+                            ? `Due in ${formatDeadlineDuration(d.remainingMs)}`
+                            : d.deadlineState === 'on_track'
+                              ? `Unlocked (${formatDeadlineDuration(d.remainingMs)} left)`
+                              : 'Upcoming (Sequential)',
+                      }));
+                      const res = await sendUpcomingDueModulesReminderEmail({
+                        toEmail: selectedUserReport.email,
+                        learnerName: selectedUserReport.name,
+                        trackLabel,
+                        reason: 'admin_reminder',
+                        modules,
+                      });
+                      setSendingReminderEmail(null);
+                      setReminderFeedback({
+                        email: selectedUserReport.email,
+                        type: res.ok ? 'success' : 'error',
+                        text: res.ok
+                          ? `Upcoming due modules reminder (${modules.length} module${modules.length === 1 ? '' : 's'}) emailed from admin@racforge.com to ${selectedUserReport.email}.`
+                          : `Could not send due modules reminder (${res.error || 'Mail relay unavailable'}).`,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#1F6E82] rounded-lg hover:bg-[#175768] disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>
+                      {sendingReminderEmail === selectedUserReport.email
+                        ? 'Sending...'
+                        : 'Send Due Modules Email'}
+                    </span>
+                  </button>
+                )}
                 {selectedUserReport.isOverdueDefaulter && (
                   <button
                     type="button"

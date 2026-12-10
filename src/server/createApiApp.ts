@@ -14,8 +14,11 @@ import {
   buildSalesContractSigningInstructionsEmail,
   buildSalesContractSubmittedLearnerEmail,
   buildSignupRequestReceivedEmail,
+  buildUpcomingDueModulesEmail,
   DEFAULT_COURSE_CERTIFICATE_TITLE,
   type AdminAlertEventType,
+  type UpcomingDueModuleItem,
+  type UpcomingDueReminderReason,
 } from '../utils/brandedEmailTemplate.ts';
 
 interface FirebaseAppletConfig {
@@ -43,7 +46,8 @@ type LearnerMailEventType =
   | 'onboarding_completed'
   | 'preliminary_certificate'
   | 'course_completion_certificate'
-  | 'training_overdue_reminder';
+  | 'training_overdue_reminder'
+  | 'upcoming_due_modules_reminder';
 
 interface LearnerEventRequestBody {
   eventType?: unknown;
@@ -63,6 +67,8 @@ interface LearnerEventRequestBody {
   contractRefNo?: unknown;
   countryName?: unknown;
   dueSince?: unknown;
+  reason?: unknown;
+  modules?: unknown;
 }
 
 interface AdminAlertRequestBody {
@@ -575,6 +581,7 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
     'preliminary_certificate',
     'course_completion_certificate',
     'training_overdue_reminder',
+    'upcoming_due_modules_reminder',
   ]);
 
   if (!allowedEvents.has(eventType as LearnerMailEventType)) {
@@ -701,6 +708,52 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
         videoTitle: cleanSingleLine(body.videoTitle, 200, 'Assigned Training Module'),
         trackLabel: cleanSingleLine(body.trackLabel, 80, 'Training Program'),
         dueSince: cleanSingleLine(body.dueSince, 80, 'Over 24 hours ago'),
+      });
+      break;
+    }
+    case 'upcoming_due_modules_reminder': {
+      const rawModules = Array.isArray(body.modules) ? body.modules : [];
+      const sanitizedModules: UpcomingDueModuleItem[] = rawModules
+        .slice(0, 15)
+        .map((raw) => {
+          const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+          return {
+            title: cleanSingleLine(item.title, 200, ''),
+            stageLabel: cleanSingleLine(item.stageLabel, 40, 'Training'),
+            dueText: cleanSingleLine(item.dueText, 80, 'Within 24 hours'),
+            statusText: cleanSingleLine(item.statusText, 60, 'Upcoming'),
+          };
+        })
+        .filter((m) => m.title.length > 0);
+
+      if (sanitizedModules.length === 0) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          error: 'At least one upcoming due module is required.',
+        });
+        return;
+      }
+
+      const rawReason = cleanSingleLine(body.reason, 40, 'due_soon');
+      const allowedReasons = new Set<UpcomingDueReminderReason>([
+        'due_soon',
+        'next_module_unlocked',
+        'after_onboarding_unlocked',
+        'admin_reminder',
+      ]);
+      const reason: UpcomingDueReminderReason = allowedReasons.has(
+        rawReason as UpcomingDueReminderReason,
+      )
+        ? (rawReason as UpcomingDueReminderReason)
+        : 'due_soon';
+
+      built = buildUpcomingDueModulesEmail({
+        learnerName,
+        toEmail: recipientEmail,
+        trackLabel: cleanSingleLine(body.trackLabel, 80, 'Training Program'),
+        reason,
+        modules: sanitizedModules,
       });
       break;
     }
