@@ -321,6 +321,7 @@ export type LearnerLifecycleEmailPayload =
       country: string;
       nationalIdNumber: string;
       address: string;
+      referenceEmail?: string;
       preferredPaymentMethod?: string;
       dedupeKey?: string;
     }
@@ -351,6 +352,7 @@ export type LearnerLifecycleEmailPayload =
       issueDate: string;
       roleTitle?: string;
       videoTitle?: string;
+      gbpGuideVideoUrl?: string;
       dedupeKey?: string;
     }
   | {
@@ -467,6 +469,13 @@ export interface AdminAlertPayload {
   country?: string;
   nationalIdNumber?: string;
   address?: string;
+  referenceEmail?: string;
+  bankAccountNumber?: string;
+  bankIfscCode?: string;
+  paypalPaymentLink?: string;
+  gbpBusinessName?: string;
+  gbpProfileUrl?: string;
+  gbpRegisteredPhone?: string;
   preferredPaymentMethod?: string;
   contractRefNo?: string;
   countryName?: string;
@@ -546,6 +555,7 @@ export interface CrmSyncEventPayload {
     | 'certificate_issued'
     | 'sales_contract_updated'
     | 'onboarding_completed'
+    | 'audience_payment_completed'
     | 'full_sync';
   email: string;
   fullName?: string;
@@ -553,10 +563,22 @@ export interface CrmSyncEventPayload {
   country?: string;
   address?: string;
   nationalIdNumber?: string;
+  nationalIdDocumentUploaded?: boolean;
+  referenceEmail?: string;
+  payoutType?: 'india_bank' | 'international_paypal' | 'paypal' | 'pending' | 'not_provided';
+  bankAccountNumber?: string;
+  bankIfscCode?: string;
+  paypalPaymentLink?: string;
   preferredPaymentMethod?: string;
+  gbpBusinessName?: string;
+  gbpProfileUrl?: string;
+  gbpRegisteredPhone?: string;
   operationsAccess?: boolean;
   salesAccess?: boolean;
   customAccess?: boolean;
+  customAudienceIds?: string[];
+  customAudienceNames?: string[];
+  audienceName?: string;
   contractStatus?: string;
   contractRefNo?: string;
   certificateType?: 'preliminary' | 'course_completion';
@@ -564,6 +586,10 @@ export interface CrmSyncEventPayload {
   roleTitle?: string;
   issueDate?: string;
   trackLabel?: string;
+  paymentStatus?: string;
+  paymentAmount?: number;
+  paymentCurrency?: string;
+  razorpayPaymentId?: string;
 }
 
 /**
@@ -608,10 +634,53 @@ export async function pushCrmPortalSyncEvent(
   }
 }
 
+export interface CrmWebhookPingResult {
+  ok: boolean;
+  configured?: boolean;
+  secretConfigured?: boolean;
+  endpoint?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  responsePreview?: string;
+  error?: string;
+}
+
+export async function pingCrmWebhook(): Promise<CrmWebhookPingResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return { ok: false, error: 'Administrator sign-in required.' };
+  }
+  try {
+    const idToken = await currentUser.getIdToken();
+    const res = await fetch('/api/crm/ping', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json().catch(() => ({}))) as CrmWebhookPingResult;
+    if (!res.ok) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        error: data.error || `Ping failed (HTTP ${res.status}).`,
+      };
+    }
+    return data;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error pinging CRM webhook.',
+    };
+  }
+}
+
 export interface VideoStreamResolution {
   playable: boolean;
   streamUrl?: string;
-  reason?: 'not_shared' | 'error';
+  reason?: 'not_shared' | 'quota_exceeded' | 'error';
   message?: string;
 }
 
@@ -667,6 +736,14 @@ export async function resolveDirectVideoStream(
 
     if (probeRes.ok && probeData.ok && probeData.playable) {
       return { playable: true, streamUrl: tokenData.streamUrl };
+    }
+
+    if (probeData.code === 'DRIVE_QUOTA_EXCEEDED') {
+      return {
+        playable: false,
+        reason: 'quota_exceeded',
+        message: probeData.error,
+      };
     }
 
     if (probeData.code === 'DRIVE_FILE_NOT_SHARED' || probeRes.status === 422) {

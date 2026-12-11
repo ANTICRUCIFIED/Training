@@ -1,13 +1,21 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   CheckCircle2,
   Clock,
+  CreditCard,
+  Edit3,
+  Eye,
+  Layers,
+  Link2,
   Mail,
   Plus,
+  Save,
   Search,
   Send,
   Shield,
+  ShieldCheck,
   Trash2,
   UserCheck,
   XCircle,
@@ -20,19 +28,35 @@ import {
 import {
   addAdminEmail,
   approveSalesAccessRequest,
+  createCustomAudience,
+  deleteCustomAudience,
+  grantCustomAudienceEmails,
   grantTeamAccessEmails,
   isValidEmail,
   normalizeEmail,
   rejectSalesAccessRequest,
   removeAdminEmail,
+  revokeAdminAudiencePaymentWaiver,
+  revokeCustomAudienceEmail,
   revokeTeamAccessEmail,
+  savePortalSettings,
+  setAdminAudiencePaymentWaiver,
+  updateCustomAudience,
+  videoBelongsToCustomAudience,
 } from '../services/firestoreService';
+import { fetchRazorpayStatus, type RazorpayGatewayStatus } from '../services/paymentService';
 import type {
   AccessRequestRecord,
   AdminUserRecord,
+  AudiencePaymentRecord,
+  CustomAudienceCurrency,
+  CustomAudiencePaymentMode,
+  CustomAudienceRecord,
+  PortalSettingsRecord,
   TeamAccessRecord,
   TrackSegment,
   TrainingVideo,
+  UserProfileRecord,
 } from '../types';
 import {
   pushCrmPortalSyncEvent,
@@ -43,6 +67,7 @@ import {
   sendTraineeApprovalWelcomeEmail,
 } from '../services/mailNotificationService';
 import { formatDeadlineDuration } from '../utils/trainingDeadlines';
+import { CertificatePreviewModal } from './CertificatePreviewModal';
 
 export interface OverdueDefaulterSummary {
   overdueCount: number;
@@ -55,6 +80,11 @@ interface TeamAccessWindowsProps {
   adminsList: AdminUserRecord[];
   accessRequests: AccessRequestRecord[];
   adminUid: string;
+  adminEmail?: string;
+  customAudiences?: CustomAudienceRecord[];
+  allAudiencePayments?: AudiencePaymentRecord[];
+  portalSettings?: PortalSettingsRecord;
+  allUserProfiles?: UserProfileRecord[];
   overdueDefaultersByEmail?: Record<string, OverdueDefaulterSummary>;
 }
 
@@ -429,18 +459,546 @@ const AccessWindowPanel: React.FC<AccessWindowPanelProps> = ({
   );
 };
 
+interface NamedCustomAudienceCardProps {
+  audience: CustomAudienceRecord;
+  allCustomAudiences: CustomAudienceRecord[];
+  members: TeamAccessRecord[];
+  assignedVideos: TrainingVideo[];
+  paymentsForAudience: AudiencePaymentRecord[];
+  profileUidByEmail: Map<string, string>;
+  adminUid: string;
+  adminEmail: string;
+  onEdit: (audience: CustomAudienceRecord) => void;
+  onPreviewCertificate: (audience: CustomAudienceRecord) => void;
+}
+
+const NamedCustomAudienceCard: React.FC<NamedCustomAudienceCardProps> = ({
+  audience,
+  allCustomAudiences,
+  members,
+  assignedVideos,
+  paymentsForAudience,
+  profileUidByEmail,
+  adminUid,
+  adminEmail,
+  onEdit,
+  onPreviewCertificate,
+}) => {
+  const [emailsInput, setEmailsInput] = useState('');
+  const [savingMembers, setSavingMembers] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [waivingEmail, setWaivingEmail] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null,
+  );
+
+  const paymentByEmail = useMemo(() => {
+    const map = new Map<string, AudiencePaymentRecord>();
+    for (const p of paymentsForAudience) {
+      map.set(normalizeEmail(p.userEmail), p);
+    }
+    return map;
+  }, [paymentsForAudience]);
+
+  const audienceNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of allCustomAudiences) map.set(a.id, a.name);
+    return map;
+  }, [allCustomAudiences]);
+
+  const paymentSummaryLabel =
+    audience.paymentMode === 'before_course'
+      ? `Pay Before Course · ${audience.paymentCurrency} ${audience.paymentAmount.toLocaleString()}`
+      : audience.paymentMode === 'before_certificate'
+        ? `Pay For Certificate · ${audience.paymentCurrency} ${audience.paymentAmount.toLocaleString()}`
+        : 'Free (No Payment Required)';
+
+  const handleAddMembers = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const rawList = emailsInput
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawList.length === 0) {
+      setFeedback({ type: 'error', text: 'Enter one or more valid email addresses.' });
+      return;
+    }
+
+    setSavingMembers(true);
+    setFeedback(null);
+    try {
+      const { added, invalid } = await grantCustomAudienceEmails(rawList, audience.id, adminUid);
+      setEmailsInput('');
+      if (added.length > 0) {
+        if (assignedVideos.length > 0) {
+          void autoShareDriveTrackSilently({
+            videos: assignedVideos,
+            emails: added,
+            accessToken: getCachedDriveAccessToken(),
+          });
+        }
+        void Promise.allSettled(
+          added.map((email) => {
+            const existing = members.find((m) => normalizeEmail(m.email) === email);
+            const nextIds = Array.from(
+              new Set([...(existing?.customAudienceIds ?? []), audience.id]),
+            );
+            const nextNames = nextIds
+              .map((id) => audienceNameById.get(id) ?? id)
+              .filter(Boolean);
+            return pushCrmPortalSyncEvent({
+              eventType: 'team_access_updated',
+              email,
+              customAudienceIds: nextIds,
+              customAudienceNames: nextNames,
+              audienceName: audience.name,
+            });
+          }),
+        );
+      }
+      if (invalid.length > 0 && added.length > 0) {
+        setFeedback({
+          type: 'success',
+          text: `Added ${added.length} member(s) to "${audience.name}". Skipped invalid: ${invalid.join(', ')}`,
+        });
+      } else if (invalid.length > 0) {
+        setFeedback({ type: 'error', text: `Invalid email(s): ${invalid.join(', ')}` });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `Added ${added.length} member(s) to "${audience.name}".`,
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to add members.',
+      });
+    } finally {
+      setSavingMembers(false);
+    }
+  };
+
+  const handleRemoveMember = async (email: string) => {
+    setFeedback(null);
+    try {
+      await revokeCustomAudienceEmail(email, audience.id, adminUid);
+      setFeedback({ type: 'success', text: `Removed ${email} from "${audience.name}".` });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to remove member.',
+      });
+    }
+  };
+
+  const handleDeleteAudience = async () => {
+    setDeleting(true);
+    setFeedback(null);
+    try {
+      await deleteCustomAudience(audience.id, adminUid);
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to delete custom audience.',
+      });
+      setDeleting(false);
+    }
+  };
+
+  const handleToggleWaiver = async (memberEmail: string) => {
+    const norm = normalizeEmail(memberEmail);
+    const existingPay = paymentByEmail.get(norm);
+    const learnerUid = existingPay?.uid || profileUidByEmail.get(norm) || '';
+    if (!learnerUid) {
+      setFeedback({
+        type: 'error',
+        text: `${norm} has not signed into the portal yet. Fee waiver becomes available right after their first Google sign-in.`,
+      });
+      return;
+    }
+    setWaivingEmail(norm);
+    setFeedback(null);
+    try {
+      if (existingPay?.status === 'waived') {
+        await revokeAdminAudiencePaymentWaiver(learnerUid, audience.id);
+        setFeedback({ type: 'success', text: `Revoked fee waiver for ${norm}.` });
+      } else {
+        await setAdminAudiencePaymentWaiver({
+          learnerUid,
+          learnerEmail: norm,
+          audience,
+          adminEmail: adminEmail || 'admin@racforge.com',
+        });
+        setFeedback({
+          type: 'success',
+          text: `Waived ${audience.paymentCurrency} ${audience.paymentAmount} fee for ${norm}.`,
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to update fee waiver.',
+      });
+    } finally {
+      setWaivingEmail(null);
+    }
+  };
+
+  return (
+    <div className="border border-slate-200 rounded-xl p-5 bg-white space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-100">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold text-slate-900">{audience.name}</h3>
+            <span className="font-mono text-[11px] text-slate-500">
+              {members.length} member{members.length === 1 ? '' : 's'} · {assignedVideos.length}{' '}
+              video{assignedVideos.length === 1 ? '' : 's'}
+            </span>
+          </div>
+          <p className="text-xs text-[#1F6E82] font-semibold flex items-center gap-1.5">
+            <Award className="w-3.5 h-3.5 shrink-0" />
+            <span>Certificate Title: {audience.certificateTitle}</span>
+          </p>
+          <p className="text-xs text-slate-600 flex items-center gap-1.5">
+            <CreditCard className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <span className={audience.paymentMode !== 'free' ? 'font-semibold text-amber-800' : ''}>
+              {paymentSummaryLabel}
+            </span>
+          </p>
+          {audience.description && (
+            <p className="text-xs text-slate-500">{audience.description}</p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onPreviewCertificate(audience)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0D2C45] bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>Preview Cert</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onEdit(audience)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+          >
+            <Edit3 className="w-3.5 h-3.5" />
+            <span>Edit</span>
+          </button>
+          {confirmingDelete ? (
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleDeleteAudience()}
+                className="px-2.5 py-1.5 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer"
+              >
+                {deleting ? 'Deleting...' : 'Confirm'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingDelete(false)}
+                className="px-2 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmingDelete(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Add Member Emails */}
+      <form onSubmit={(e) => void handleAddMembers(e)} className="flex flex-col sm:flex-row gap-2">
+        <input
+          type="text"
+          value={emailsInput}
+          onChange={(e) => setEmailsInput(e.target.value)}
+          placeholder="Add member email(s) separated by comma..."
+          className="flex-1 px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
+        />
+        <button
+          type="submit"
+          disabled={savingMembers}
+          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D2C45] hover:bg-[#143d5e] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>{savingMembers ? 'Adding...' : 'Add Members'}</span>
+        </button>
+      </form>
+
+      {feedback && (
+        <div
+          className={`p-2.5 rounded-lg text-xs border ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-red-50 border-red-200 text-red-800'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Member List */}
+      <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-52 overflow-y-auto">
+        {members.length === 0 ? (
+          <div className="p-4 text-center text-xs text-slate-500">
+            No member emails assigned to this custom audience yet.
+          </div>
+        ) : (
+          members.map((member) => {
+            const norm = normalizeEmail(member.email);
+            const payment = paymentByEmail.get(norm);
+            const hasUid = Boolean(payment?.uid || profileUidByEmail.get(norm));
+            const isPaid = payment?.status === 'paid';
+            const isWaived = payment?.status === 'waived';
+            return (
+              <div
+                key={member.email}
+                className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 hover:bg-slate-50 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium text-slate-900 truncate">{member.email}</p>
+                  {member.displayName && member.displayName !== member.email && (
+                    <p className="text-[11px] text-slate-500 truncate">{member.displayName}</p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {audience.paymentMode !== 'free' && (
+                    <>
+                      <span
+                        className={`font-mono text-[11px] font-semibold ${
+                          isPaid
+                            ? 'text-emerald-700'
+                            : isWaived
+                              ? 'text-sky-700'
+                              : 'text-amber-700'
+                        }`}
+                      >
+                        {isPaid ? 'Paid' : isWaived ? 'Fee Waived' : 'Unpaid'}
+                      </span>
+                      {!isPaid && (
+                        <button
+                          type="button"
+                          disabled={waivingEmail === norm || !hasUid}
+                          title={
+                            hasUid
+                              ? isWaived
+                                ? 'Revoke admin fee waiver'
+                                : 'Waive Razorpay fee for this learner'
+                              : 'Available after learner completes first Google sign-in'
+                          }
+                          onClick={() => void handleToggleWaiver(member.email)}
+                          className="px-2 py-1 text-[11px] font-medium text-[#1F6E82] hover:bg-teal-50 disabled:opacity-40 rounded cursor-pointer"
+                        >
+                          {waivingEmail === norm
+                            ? 'Saving...'
+                            : isWaived
+                              ? 'Revoke Waiver'
+                              : 'Waive Fee'}
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveMember(member.email)}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 rounded cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Remove</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
   videos,
   teamAccessList,
   adminsList,
   accessRequests,
   adminUid,
+  adminEmail = '',
+  customAudiences = [],
+  allAudiencePayments = [],
+  portalSettings,
+  allUserProfiles = [],
   overdueDefaultersByEmail,
 }) => {
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [adminError, setAdminError] = useState<string | null>(null);
   const [adminSuccess, setAdminSuccess] = useState<string | null>(null);
   const [addingAdmin, setAddingAdmin] = useState(false);
+
+  // Portal Settings — GBP Setup Tutorial Video URL
+  const [gbpGuideUrlInput, setGbpGuideUrlInput] = useState(
+    portalSettings?.gbpGuideVideoUrl ?? '',
+  );
+  const [savingGbpSettings, setSavingGbpSettings] = useState(false);
+  const [gbpSettingsFeedback, setGbpSettingsFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setGbpGuideUrlInput(portalSettings?.gbpGuideVideoUrl ?? '');
+  }, [portalSettings?.gbpGuideVideoUrl]);
+
+  // Named Custom Audiences + Razorpay Status
+  const [razorpayStatus, setRazorpayStatus] = useState<RazorpayGatewayStatus | null>(null);
+  const [editingAudienceId, setEditingAudienceId] = useState<string | null>(null);
+  const [audName, setAudName] = useState('');
+  const [audCertTitle, setAudCertTitle] = useState('');
+  const [audDescription, setAudDescription] = useState('');
+  const [audPaymentMode, setAudPaymentMode] = useState<CustomAudiencePaymentMode>('free');
+  const [audPaymentAmount, setAudPaymentAmount] = useState<string>('999');
+  const [audPaymentCurrency, setAudPaymentCurrency] = useState<CustomAudienceCurrency>('INR');
+  const [savingAudience, setSavingAudience] = useState(false);
+  const [audienceFeedback, setAudienceFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [previewCertAudience, setPreviewCertAudience] = useState<CustomAudienceRecord | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchRazorpayStatus().then((status) => {
+      if (active) setRazorpayStatus(status);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const profileUidByEmail = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of allUserProfiles) {
+      const email = normalizeEmail(u.email);
+      if (email && u.uid) map.set(email, u.uid);
+    }
+    return map;
+  }, [allUserProfiles]);
+
+  const resetAudienceForm = () => {
+    setEditingAudienceId(null);
+    setAudName('');
+    setAudCertTitle('');
+    setAudDescription('');
+    setAudPaymentMode('free');
+    setAudPaymentAmount('999');
+    setAudPaymentCurrency('INR');
+  };
+
+  const handleEditAudience = (aud: CustomAudienceRecord) => {
+    setEditingAudienceId(aud.id);
+    setAudName(aud.name);
+    setAudCertTitle(aud.certificateTitle);
+    setAudDescription(aud.description);
+    setAudPaymentMode(aud.paymentMode);
+    setAudPaymentAmount(aud.paymentAmount > 0 ? String(aud.paymentAmount) : '999');
+    setAudPaymentCurrency(aud.paymentCurrency);
+    setAudienceFeedback(null);
+  };
+
+  const handleSaveAudience = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAudienceFeedback(null);
+    const trimmedName = audName.trim();
+    const trimmedCert = audCertTitle.trim();
+    if (trimmedName.length < 2) {
+      setAudienceFeedback({ type: 'error', text: 'Audience name must be at least 2 characters.' });
+      return;
+    }
+    if (trimmedCert.length < 2) {
+      setAudienceFeedback({
+        type: 'error',
+        text: 'Custom certificate title must be at least 2 characters.',
+      });
+      return;
+    }
+    const numericAmount = audPaymentMode === 'free' ? 0 : Math.round(Number(audPaymentAmount) || 0);
+    if (audPaymentMode !== 'free' && numericAmount < 1) {
+      setAudienceFeedback({
+        type: 'error',
+        text: 'Enter a valid fee amount (at least 1) for paid custom audiences.',
+      });
+      return;
+    }
+
+    setSavingAudience(true);
+    try {
+      const payload = {
+        name: trimmedName,
+        certificateTitle: trimmedCert,
+        description: audDescription.trim(),
+        paymentMode: audPaymentMode,
+        paymentAmount: numericAmount,
+        paymentCurrency: audPaymentCurrency,
+      };
+      if (editingAudienceId) {
+        await updateCustomAudience(editingAudienceId, payload, adminUid);
+        setAudienceFeedback({
+          type: 'success',
+          text: `Updated custom audience "${trimmedName}" (Certificate: "${trimmedCert}").`,
+        });
+      } else {
+        await createCustomAudience(payload, adminUid);
+        setAudienceFeedback({
+          type: 'success',
+          text: `Created custom audience "${trimmedName}". You can now assign emails below and assign videos in Upload & Videos.`,
+        });
+      }
+      resetAudienceForm();
+    } catch (err) {
+      setAudienceFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to save custom audience.',
+      });
+    } finally {
+      setSavingAudience(false);
+    }
+  };
+
+  const handleSaveGbpSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGbpSettingsFeedback(null);
+    setSavingGbpSettings(true);
+    try {
+      await savePortalSettings(gbpGuideUrlInput, adminEmail || 'admin@racforge.com');
+      setGbpSettingsFeedback({
+        type: 'success',
+        text: gbpGuideUrlInput.trim()
+          ? 'Saved Google Business Profile tutorial video link. It will automatically appear in bold, large-sized text inside Preliminary Certificate emails.'
+          : 'Cleared Google Business Profile tutorial video link.',
+      });
+    } catch (err) {
+      setGbpSettingsFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to save portal settings.',
+      });
+    } finally {
+      setSavingGbpSettings(false);
+    }
+  };
 
   // Approval queue state
   const [requestFilter, setRequestFilter] = useState<'pending' | 'all'>('pending');
@@ -1045,6 +1603,276 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         />
       </div>
 
+      {/* Unlimited Named Custom Audiences, Custom Certificates & Optional Razorpay Paywall */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-100">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <Layers className="w-4 h-4 text-[#1F6E82]" />
+              <span>Named Custom Audiences, Custom Certificates &amp; Razorpay Payment Gateway</span>
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Create unlimited named custom audiences, each with its own custom certificate title,
+              member allowlist, video catalog, and optional Razorpay payment gate (pay before
+              starting the course or pay before downloading the certificate).
+            </p>
+          </div>
+          <div className="shrink-0 text-right">
+            <span
+              className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                razorpayStatus?.configured ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {razorpayStatus === null
+                  ? 'Checking Razorpay...'
+                  : razorpayStatus.configured
+                    ? 'Razorpay Gateway Active'
+                    : 'Razorpay Env Keys Not Configured'}
+              </span>
+            </span>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              {customAudiences.length} custom audience{customAudiences.length === 1 ? '' : 's'}
+            </p>
+          </div>
+        </div>
+
+        {/* Create / Edit Named Custom Audience Form */}
+        <form
+          onSubmit={(e) => void handleSaveAudience(e)}
+          className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-4"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-slate-900">
+              {editingAudienceId ? 'Edit Named Custom Audience' : 'Create New Custom Audience'}
+            </h3>
+            {editingAudienceId && (
+              <button
+                type="button"
+                onClick={resetAudienceForm}
+                className="text-xs text-slate-600 hover:text-slate-900 underline cursor-pointer"
+              >
+                Cancel Edit
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Custom Audience Name *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={100}
+                value={audName}
+                onChange={(e) => setAudName(e.target.value)}
+                placeholder="e.g. Medical Device Regulatory Cohort — Batch 1"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Custom Certificate Title *
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={160}
+                value={audCertTitle}
+                onChange={(e) => setAudCertTitle(e.target.value)}
+                placeholder="e.g. Certified Medical Device Regulatory Specialist"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Audience Description (Optional)
+            </label>
+            <input
+              type="text"
+              maxLength={400}
+              value={audDescription}
+              onChange={(e) => setAudDescription(e.target.value)}
+              placeholder="Short description shown to enrolled learners in this custom audience..."
+              className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+            />
+          </div>
+
+          {/* Optional Razorpay Payment Gateway Settings */}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4 pt-2 border-t border-slate-200">
+            <div className="md:col-span-6">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Optional Razorpay Payment Gate
+              </label>
+              <select
+                value={audPaymentMode}
+                onChange={(e) => setAudPaymentMode(e.target.value as CustomAudiencePaymentMode)}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+              >
+                <option value="free">Free — No Payment Required</option>
+                <option value="before_course">Paid — Pay to Start the Course</option>
+                <option value="before_certificate">
+                  Paid — Pay to Download the Certificate
+                </option>
+              </select>
+            </div>
+
+            {audPaymentMode !== 'free' && (
+              <>
+                <div className="md:col-span-3">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Currency *
+                  </label>
+                  <select
+                    value={audPaymentCurrency}
+                    onChange={(e) =>
+                      setAudPaymentCurrency(e.target.value as CustomAudienceCurrency)
+                    }
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                  >
+                    <option value="INR">INR (₹)</option>
+                    <option value="USD">USD ($)</option>
+                  </select>
+                </div>
+
+                <div className="md:col-span-3">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Fee Amount *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000000}
+                    required
+                    value={audPaymentAmount}
+                    onChange={(e) => setAudPaymentAmount(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+
+          {audPaymentMode !== 'free' && razorpayStatus && !razorpayStatus.configured && (
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+              Note: Configure <span className="font-mono">RAZORPAY_KEY_ID</span> and{' '}
+              <span className="font-mono">RAZORPAY_KEY_SECRET</span> in your server environment
+              variables to accept live payments. You can still configure paid audiences now and
+              waive fees per learner anytime.
+            </p>
+          )}
+
+          {audienceFeedback && (
+            <div
+              className={`p-3 rounded-lg text-xs border ${
+                audienceFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-800'
+              }`}
+            >
+              {audienceFeedback.text}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end">
+            <button
+              type="submit"
+              disabled={savingAudience}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#1F6E82] hover:bg-[#175768] disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>
+                {savingAudience
+                  ? 'Saving...'
+                  : editingAudienceId
+                    ? 'Save Custom Audience Changes'
+                    : 'Create Custom Audience'}
+              </span>
+            </button>
+          </div>
+        </form>
+
+        {/* List of Created Named Custom Audiences */}
+        {customAudiences.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+            No named custom audiences created yet. Use the form above to create your first named
+            cohort with a custom certificate title and optional Razorpay paywall.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {customAudiences.map((aud) => (
+              <NamedCustomAudienceCard
+                key={aud.id}
+                audience={aud}
+                allCustomAudiences={customAudiences}
+                members={teamAccessList.filter((m) =>
+                  (m.customAudienceIds ?? []).includes(aud.id),
+                )}
+                assignedVideos={videos.filter((v) => videoBelongsToCustomAudience(v, aud.id))}
+                paymentsForAudience={allAudiencePayments.filter((p) => p.audienceId === aud.id)}
+                profileUidByEmail={profileUidByEmail}
+                adminUid={adminUid}
+                adminEmail={adminEmail}
+                onEdit={handleEditAudience}
+                onPreviewCertificate={setPreviewCertAudience}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Portal Settings: Google Business Profile Tutorial Video Link */}
+      <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="pb-3 border-b border-slate-100">
+          <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+            <Link2 className="w-4 h-4 text-[#1F6E82]" />
+            <span>Preliminary Certificate Email — Google Business Profile Video Link</span>
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            This video guide link is automatically included in bold, large-sized text inside the
+            Preliminary Certificate email so learners know how to create their mandatory Google
+            Business Profile before signing the Sales Agreement.
+          </p>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveGbpSettings(e)} className="space-y-3">
+          <div className="flex flex-col sm:flex-row gap-3">
+            <input
+              type="url"
+              value={gbpGuideUrlInput}
+              onChange={(e) => setGbpGuideUrlInput(e.target.value)}
+              placeholder="https://drive.google.com/file/d/... or https://youtu.be/..."
+              className="flex-1 px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white font-mono text-xs"
+            />
+            <button
+              type="submit"
+              disabled={savingGbpSettings}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0D2C45] hover:bg-[#133b5c] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{savingGbpSettings ? 'Saving...' : 'Save Video Link'}</span>
+            </button>
+          </div>
+          {gbpSettingsFeedback && (
+            <div
+              className={`p-3 rounded-lg text-xs border ${
+                gbpSettingsFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-800'
+              }`}
+            >
+              {gbpSettingsFeedback.text}
+            </div>
+          )}
+        </form>
+      </section>
+
       {/* Platform Administrators */}
       <section className="bg-white border border-slate-200 rounded-xl p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 mb-5 border-b border-slate-100">
@@ -1134,6 +1962,14 @@ export const TeamAccessWindows: React.FC<TeamAccessWindowsProps> = ({
         </div>
       </section>
 
+      <CertificatePreviewModal
+        isOpen={Boolean(previewCertAudience)}
+        initialType="course_completion"
+        initialRole="operations"
+        initialCourseTitle={previewCertAudience?.certificateTitle ?? ''}
+        initialCustomCertificateTitle={previewCertAudience?.certificateTitle ?? ''}
+        onClose={() => setPreviewCertAudience(null)}
+      />
     </div>
   );
 };

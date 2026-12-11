@@ -216,21 +216,36 @@ export function exportContractsToExcel(params: {
     const nationalIdNumber = c.nationalIdNumber || profile?.nationalIdNumber || '';
     const contactEmail = profile?.contactEmail || c.email;
 
+    const referenceEmail = c.referenceEmail || profile?.referenceEmail || '';
+    const bankAccountNumber = c.bankAccountNumber || profile?.bankAccountNumber || '';
+    const bankIfscCode = c.bankIfscCode || profile?.bankIfscCode || '';
+    const paypalPaymentLink = c.paypalPaymentLink || profile?.paypalPaymentLink || '';
+
     return {
       'S.No.': idx + 1,
       'Contract Ref No': c.contractRefNo || '',
       'Contract Status': formatStatusReadable(c.status),
       'Name (As Per National ID Proof)': legalName,
       'National ID Number': nationalIdNumber,
+      'National ID Proof Uploaded':
+        (c.nationalIdDocumentDataUrl || profile?.nationalIdDocumentDataUrl || '').length >= 30
+          ? 'Yes'
+          : 'No',
       'Phone Number': phone,
       Country: country,
       'Contact Email ID': contactEmail,
       'Verified Login Email': c.email,
+      'Reference Email ID': referenceEmail,
       'Jurisdiction Regime':
         c.countryType === 'india' ? 'India (Domestic)' : 'International (Cross-Border)',
       'Complete Address (As Per National ID)': address,
-      'Preferred Payment Method': c.paymentMethod || 'PayPal',
-      'Google Business Profile': c.gbpBusinessName || '',
+      'Preferred Payment Method': c.paymentMethod || '',
+      'Bank Account Number (India)': bankAccountNumber,
+      'IFSC Code (India)': bankIfscCode,
+      'PayPal Payment Link (International)': paypalPaymentLink,
+      'Google Business Profile Name': c.gbpBusinessName || '',
+      'Google Business Profile Link': c.gbpProfileUrl || '',
+      'GBP Registered Mobile': c.gbpRegisteredPhone || '',
       'Training Deadline': c.trainingDeadline || '',
       'Clauses Agreed Count': c.acceptedClauses.length,
       'Invited / Generated On': formatExcelDate(c.createdAt),
@@ -282,11 +297,23 @@ export function exportContractsToExcel(params: {
       'S.No.': idx + 1,
       'Name (As Per National ID Proof)': p.legalName || p.displayName || '',
       'National ID Number': p.nationalIdNumber || matchedContract?.nationalIdNumber || '',
+      'National ID Proof Uploaded':
+        (p.nationalIdDocumentDataUrl || matchedContract?.nationalIdDocumentDataUrl || '').length >=
+        30
+          ? 'Yes'
+          : 'No',
       'Phone Number': p.phone || '',
       Country: p.country || '',
       'Complete Address (As Per National ID)': p.address || matchedContract?.address || '',
       'Contact Email ID': p.contactEmail || p.email,
       'Verified Login Email': p.email,
+      'Reference Email ID': p.referenceEmail || matchedContract?.referenceEmail || '',
+      'Bank Account Number (India)': p.bankAccountNumber || matchedContract?.bankAccountNumber || '',
+      'IFSC Code (India)': p.bankIfscCode || matchedContract?.bankIfscCode || '',
+      'PayPal Payment Link (International)':
+        p.paypalPaymentLink || matchedContract?.paypalPaymentLink || '',
+      'GBP Profile Link': matchedContract?.gbpProfileUrl || '',
+      'GBP Registered Mobile': matchedContract?.gbpRegisteredPhone || '',
       'Assigned Windows': windows.join(', ') || 'Pending / Direct',
       'First-Login Profile Submitted On': formatExcelDate(p.onboardingProfileCompletedAt),
       'Sales Contract Status (In Current Filter)': matchedContract

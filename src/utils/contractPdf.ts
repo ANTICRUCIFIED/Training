@@ -98,12 +98,21 @@ export function createSampleSalesContract(countryType: ContractCountryType): Sal
       ? '402, Sector 45, Gurugram, Haryana 122003, India'
       : '24 Bishopsgate, London EC2N 4BQ, United Kingdom',
     nationalIdNumber: isIndia ? 'ABCDE1234F' : 'UK-987654321',
+    nationalIdDocumentDataUrl: createSampleProfilePhotoDataUrl(isIndia ? 'ID-IN' : 'ID-UK'),
+    referenceEmail: 'mentor.partner@racforge.com',
+    bankAccountNumber: isIndia ? '50100234567890' : '',
+    bankIfscCode: isIndia ? 'HDFC0001234' : '',
+    paypalPaymentLink: isIndia ? '' : 'https://paypal.me/elenabrooks',
     paymentMethod: isIndia
-      ? 'PayPal (arjun.mehta.sample@gmail.com)'
-      : 'PayPal (elena.brooks.sample@gmail.com)',
+      ? 'India Bank Transfer — A/C 50100234567890 · IFSC HDFC0001234'
+      : 'PayPal — https://paypal.me/elenabrooks',
     gbpBusinessName: isIndia
       ? 'Arjun Mehta Sales Advisory — in partnership with RAC Forge Pvt. Ltd.'
       : 'Elena Brooks Commercial Desk — in partnership with RAC Forge Pvt. Ltd.',
+    gbpProfileUrl: isIndia
+      ? 'https://maps.app.goo.gl/racforgeIndiaSample'
+      : 'https://maps.app.goo.gl/racforgeUkSample',
+    gbpRegisteredPhone: isIndia ? '+91 98100 12345' : '+44 7700 900123',
     profilePhotoDataUrl: createSampleProfilePhotoDataUrl(isIndia ? 'AM' : 'EB'),
     signatureDataUrl: createSampleSignatureDataUrl(isIndia ? 'Arjun Mehta' : 'Elena Brooks'),
     acceptedClauses: clauses.map((c) => c.id),
@@ -330,11 +339,25 @@ async function buildSignedContractPdfDoc(
     }
   }
 
+  const payoutLine =
+    contract.countryType === 'india' && contract.bankAccountNumber
+      ? `Bank A/C: ${contract.bankAccountNumber} | IFSC: ${contract.bankIfscCode || '—'}`
+      : contract.paypalPaymentLink
+        ? `PayPal: ${contract.paypalPaymentLink}`
+        : contract.paymentMethod || '—';
+
   const infoRows: Array<[string, string]> = [
     ['Full Legal Name', contract.fullName || '—'],
     ['Verified Email (Gmail)', contract.email],
+    ...(contract.referenceEmail ? [['Reference Email ID', contract.referenceEmail] as [string, string]] : []),
     ['Phone Number', contract.phone || '—'],
     ['National ID Number', contract.nationalIdNumber || '—'],
+    [
+      'National ID Proof',
+      (contract.nationalIdDocumentDataUrl ?? '').length >= 30
+        ? 'Uploaded & Verified (On File)'
+        : '—',
+    ],
     [
       'Country & Regime',
       `${contract.countryName || '—'} (${
@@ -344,11 +367,13 @@ async function buildSignedContractPdfDoc(
       })`,
     ],
     ['Address (As Per ID)', contract.address || '—'],
-    ['Preferred Payment Method', contract.paymentMethod || 'PayPal'],
+    ['Verified Payout Details', payoutLine],
     [
       'Google Business Profile',
       contract.gbpBusinessName || 'In partnership with RAC Forge Private Limited',
     ],
+    ['GBP Profile Link', contract.gbpProfileUrl || '—'],
+    ['GBP Registered Mobile', contract.gbpRegisteredPhone || contract.phone || '—'],
     ['Training Deadline', contract.trainingDeadline || 'As per portal onboarding schedule'],
     ['Company Website', RAC_FORGE_WEBSITE_URL],
   ];

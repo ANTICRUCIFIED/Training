@@ -24,6 +24,7 @@ interface CertificatePreviewModalProps {
   initialType?: CertificateKind;
   initialRole?: CertificateRoleKey;
   initialCourseTitle?: string;
+  initialCustomCertificateTitle?: string;
   onClose: () => void;
 }
 
@@ -32,10 +33,12 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
   initialType = 'preliminary',
   initialRole = 'sales',
   initialCourseTitle = '',
+  initialCustomCertificateTitle = '',
   onClose,
 }) => {
   const [certType, setCertType] = useState<CertificateKind>(initialType);
   const [roleKey, setRoleKey] = useState<CertificateRoleKey>(initialRole);
+  const [customTitle, setCustomTitle] = useState(initialCustomCertificateTitle);
   const [sampleName, setSampleName] = useState('Aarav Sharma');
   const [courseTitle, setCourseTitle] = useState(
     initialCourseTitle.trim() || CERTIFICATE_ROLE_CONFIG[initialRole].defaultCourseTitle,
@@ -46,23 +49,33 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
     if (isOpen) {
       setCertType(initialType);
       setRoleKey(initialRole);
+      setCustomTitle(initialCustomCertificateTitle);
       setCourseTitle(
-        initialCourseTitle.trim() || CERTIFICATE_ROLE_CONFIG[initialRole].defaultCourseTitle,
+        initialCourseTitle.trim() ||
+          initialCustomCertificateTitle.trim() ||
+          CERTIFICATE_ROLE_CONFIG[initialRole].defaultCourseTitle,
       );
     }
-  }, [isOpen, initialType, initialRole, initialCourseTitle]);
+  }, [isOpen, initialType, initialRole, initialCourseTitle, initialCustomCertificateTitle]);
 
   if (!isOpen) return null;
 
   const isPreliminary = certType === 'preliminary';
   const issueDate = formatCertificateDate();
-  const sampleId = buildCertificateId('sample-uid', 'sample-video', certType, roleKey);
+  const sampleId = buildCertificateId(
+    'sample-uid',
+    'sample-video',
+    certType,
+    roleKey,
+    customTitle.trim() || undefined,
+  );
   const displayName = sampleName.trim() || 'Aarav Sharma';
   const roleInfo = CERTIFICATE_ROLE_CONFIG[roleKey];
   const details = getCertificateDisplayDetails({
     certificateType: certType,
     roleKey,
     courseTitle: isPreliminary ? undefined : courseTitle,
+    customCertificateTitle: customTitle.trim() || undefined,
   });
 
   const handleRoleSwitch = (nextRole: CertificateRoleKey) => {
@@ -76,14 +89,15 @@ export const CertificatePreviewModal: React.FC<CertificatePreviewModalProps> = (
   const sampleParams = {
     certificateType: certType,
     roleKey,
+    customCertificateTitle: customTitle.trim() || undefined,
     recipientName: displayName,
     recipientEmail: 'candidate@racforge.com',
     certificateId: sampleId,
     issueDate,
     courseTitle: isPreliminary ? undefined : details.resolvedCourse,
     moduleTitle: isPreliminary
-      ? `Pre-Onboarding Final Assessment (${roleInfo.roleTitle})`
-      : `Final Assessment (${roleInfo.roleTitle})`,
+      ? `Pre-Onboarding Final Assessment (${customTitle.trim() || roleInfo.roleTitle})`
+      : `Final Assessment (${customTitle.trim() || roleInfo.roleTitle})`,
   };
 
   const handleDownloadSamplePdf = async () => {

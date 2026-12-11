@@ -29,17 +29,22 @@ export interface ShareDriveAudienceResult {
 }
 
 export function collectAuthorizedEmailsForVideo(
-  video: Pick<TrainingVideo, 'audiences' | 'customEmails'>,
+  video: Pick<TrainingVideo, 'audiences' | 'customEmails'> & { customAudienceIds?: string[] },
   teamAccessList: TeamAccessRecord[],
 ): string[] {
   const emailSet = new Set<string>();
+  const videoCustomIds = Array.isArray(video.customAudienceIds) ? video.customAudienceIds : [];
   for (const member of teamAccessList) {
     const email = normalizeEmail(member.email);
     if (!email) continue;
+    const memberCustomIds = Array.isArray(member.customAudienceIds) ? member.customAudienceIds : [];
+    const matchesNamedAudience =
+      videoCustomIds.length > 0 && videoCustomIds.some((id) => memberCustomIds.includes(id));
     if (
       (video.audiences.includes('operations') && member.operationsAccess) ||
       (video.audiences.includes('sales') && member.salesAccess) ||
-      (video.audiences.includes('custom') && member.customAccess)
+      (video.audiences.includes('custom') && member.customAccess) ||
+      matchesNamedAudience
     ) {
       emailSet.add(email);
     }

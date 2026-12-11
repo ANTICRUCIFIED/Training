@@ -35,6 +35,58 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export function buildImportantLinkCallout(params: {
+  heading: string;
+  description?: string;
+  url: string;
+  linkLabel?: string;
+  buttonLabel?: string;
+  accentBg?: string;
+  accentBorder?: string;
+  headingColor?: string;
+  buttonBg?: string;
+}): string {
+  const safeUrl = escapeHtml(params.url.trim());
+  const safeHeading = escapeHtml(params.heading.trim());
+  const safeDesc = params.description ? escapeHtml(params.description.trim()) : '';
+  const safeLinkLabel = escapeHtml((params.linkLabel ?? params.url).trim());
+  const safeBtnLabel = params.buttonLabel ? escapeHtml(params.buttonLabel.trim()) : '';
+  const bg = params.accentBg ?? '#f0f9ff';
+  const border = params.accentBorder ?? '#0284c7';
+  const headingColor = params.headingColor ?? '#0c4a6e';
+  const btnBg = params.buttonBg ?? '#0D2C45';
+
+  return `
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:20px 0;background-color:${bg};border:2px solid ${border};border-radius:10px;">
+      <tr>
+        <td style="padding:18px 20px;">
+          <div style="font-size:19px;font-weight:800;line-height:1.3;color:${headingColor};margin-bottom:8px;">
+            ${safeHeading}
+          </div>
+          ${
+            safeDesc
+              ? `<div style="font-size:13px;line-height:1.6;color:#334155;margin-bottom:10px;">${safeDesc}</div>`
+              : ''
+          }
+          <div style="margin:10px 0 12px;word-break:break-all;">
+            <a href="${safeUrl}" style="font-size:17px;font-weight:800;line-height:1.4;color:#1d4ed8;text-decoration:underline;">
+              ${safeLinkLabel}
+            </a>
+          </div>
+          ${
+            safeBtnLabel
+              ? `<div style="margin-top:12px;">
+                  <a href="${safeUrl}" style="display:inline-block;background-color:${btnBg};color:#ffffff;font-size:15px;font-weight:800;text-decoration:none;padding:13px 24px;border-radius:8px;">
+                    ${safeBtnLabel}
+                  </a>
+                </div>`
+              : ''
+          }
+        </td>
+      </tr>
+    </table>`;
+}
+
 const DEFAULT_SOCIALS: Required<SocialLinksConfig> = {
   website: 'https://www.racforge.com',
   linkedin: 'https://www.linkedin.com/company/racforge',
@@ -198,16 +250,17 @@ export function buildPortalInvitationEmail(params: {
       <tr>
         <td style="padding:16px 18px;">
           <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#64748b;margin-bottom:4px;">Pre-Approved Login Email</div>
-          <div style="font-size:14px;font-weight:700;color:#0f172a;font-family:Courier,monospace;margin-bottom:12px;">${safeEmail}</div>
-          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#64748b;margin-bottom:4px;">Training Portal URL</div>
-          <div><a href="${safePortal}" style="color:#2563eb;font-weight:700;text-decoration:underline;">${safePortal}</a></div>
+          <div style="font-size:15px;font-weight:700;color:#0f172a;font-family:Courier,monospace;">${safeEmail}</div>
         </td>
       </tr>
     </table>
 
-    <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Visit training.racforge.com &amp; Sign In with Google</a>
-    </div>
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — RAC Forge Training Portal',
+      description: 'Open this link and sign in with your pre-approved Google account to begin onboarding:',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Visit training.racforge.com & Sign In with Google',
+    })}
 
     <h2 style="margin:20px 0 10px;font-size:15px;color:#0f172a;">Your Precise Trainee Journey at RAC Forge Pvt. Ltd.</h2>
     <ol style="margin:0 0 18px;padding-left:20px;color:#334155;font-size:13px;line-height:1.65;">
@@ -366,15 +419,16 @@ export function buildTraineeWelcomeEmail(params: {
       <tr>
         <td style="padding:16px 18px;">
           <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#64748b;margin-bottom:4px;">Approved Login Email</div>
-          <div style="font-size:15px;font-weight:700;color:#0f172a;font-family:Courier,monospace;margin-bottom:12px;">${safeEmail}</div>
-          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:#64748b;margin-bottom:4px;">Training Portal Link</div>
-          <div><a href="${safePortal}" style="color:#2563eb;font-weight:700;text-decoration:underline;">${safePortal}</a></div>
+          <div style="font-size:15px;font-weight:700;color:#0f172a;font-family:Courier,monospace;">${safeEmail}</div>
         </td>
       </tr>
     </table>
-    <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#0f172a;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Visit training.racforge.com &amp; Sign In with Google</a>
-    </div>
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — Sign In to RAC Forge Training Portal',
+      description: 'Use the link below to sign in with Google and start your assigned training modules:',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Visit training.racforge.com & Sign In with Google',
+    })}
     <h2 style="margin:18px 0 8px;font-size:15px;color:#0f172a;">Your Onboarding Journey</h2>
     ${salesJourneyAndRules}
   `;
@@ -436,6 +490,7 @@ export function buildCertificateIssuedEmail(params: {
   roleTitle?: string;
   courseTitle?: string;
   videoTitle?: string;
+  gbpGuideVideoUrl?: string;
 }): { subject: string; html: string } {
   const isPreliminary = params.certificateType === 'preliminary';
   const safeName = escapeHtml(params.learnerName.trim() || 'Learner');
@@ -449,7 +504,7 @@ export function buildCertificateIssuedEmail(params: {
     : (params.courseTitle ?? '').trim() || DEFAULT_COURSE_CERTIFICATE_TITLE;
   const safeCourseTitle = escapeHtml(resolvedCourseTitle);
   const safeVideoTitle = escapeHtml((params.videoTitle ?? '').trim());
-  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+  const cleanGbpUrl = (params.gbpGuideVideoUrl ?? '').trim();
 
   const certificateHeading = isPreliminary
     ? 'PRELIMINARY TRAINING CERTIFICATE'
@@ -462,6 +517,33 @@ export function buildCertificateIssuedEmail(params: {
   const accentBorder = isPreliminary ? '#1F6E82' : '#B59449';
   const accentBg = isPreliminary ? '#f0fdfa' : '#fffbeb';
   const accentText = isPreliminary ? '#0D2C45' : '#78350f';
+
+  const gbpTutorialCallout = isPreliminary
+    ? cleanGbpUrl && /^https:\/\/.+/i.test(cleanGbpUrl)
+      ? buildImportantLinkCallout({
+          heading: 'IMPORTANT LINK — How to Make Your Google Business Profile (Mandatory Before Signing Agreement)',
+          description:
+            'Watch this step-by-step video guide to create your Google Business Profile. IMPORTANT: You must register your Google Business Profile using the EXACT SAME mobile number you provided during first login on the Training Portal.',
+          url: cleanGbpUrl,
+          buttonLabel: 'Watch Google Business Profile Setup Video',
+          accentBg: '#fffbeb',
+          accentBorder: '#d97706',
+          headingColor: '#78350f',
+          buttonBg: '#b45309',
+        })
+      : `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:20px 0;background-color:#fffbeb;border:2px solid #d97706;border-radius:10px;">
+          <tr>
+            <td style="padding:18px 20px;">
+              <div style="font-size:18px;font-weight:800;line-height:1.3;color:#78350f;margin-bottom:8px;">
+                IMPORTANT NEXT STEP — Create Your Google Business Profile
+              </div>
+              <div style="font-size:14px;font-weight:600;line-height:1.6;color:#334155;">
+                Before signing your Independent Sales Contractor Agreement, create your Google Business Profile using the <strong>EXACT SAME mobile number</strong> you provided during first login on the Training Portal.
+              </div>
+            </td>
+          </tr>
+        </table>`
+    : '';
 
   const bodyHtml = `
     <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">
@@ -522,9 +604,14 @@ export function buildCertificateIssuedEmail(params: {
         : ''
     }
 
-    <div style="margin:20px 0 8px;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Download Official Full-Page A4 PDF Certificate</a>
-    </div>
+    ${gbpTutorialCallout}
+
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — Download Your Official A4 PDF Certificate',
+      description: 'Sign in to the RAC Forge Training Portal to download or print your official A4 certificate:',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Download Official Full-Page A4 PDF Certificate',
+    })}
   `;
 
   const subject = isPreliminary
@@ -550,6 +637,7 @@ export function buildFirstLoginProfileConfirmedEmail(params: {
   country: string;
   nationalIdNumber: string;
   address: string;
+  referenceEmail?: string;
   preferredPaymentMethod?: string;
 }): { subject: string; html: string } {
   const safeName = escapeHtml(params.legalName.trim() || 'Team Member');
@@ -559,8 +647,10 @@ export function buildFirstLoginProfileConfirmedEmail(params: {
   const safeCountry = escapeHtml(params.country.trim());
   const safeNationalId = escapeHtml(params.nationalIdNumber.trim());
   const safeAddress = escapeHtml(params.address.trim());
-  const safePayment = escapeHtml((params.preferredPaymentMethod ?? 'PayPal').trim() || 'PayPal');
-  const safePortal = escapeHtml(TRAINING_PORTAL_URL);
+  const safeRefEmail = escapeHtml((params.referenceEmail ?? '').trim());
+  const safePayment = escapeHtml(
+    (params.preferredPaymentMethod ?? '').trim() || 'Skipped (to be provided at contract signing)',
+  );
 
   const bodyHtml = `
     <h1 style="margin:0 0 12px;font-size:20px;line-height:1.3;color:#0f172a;">Identity &amp; Agreement Profile Saved</h1>
@@ -578,13 +668,16 @@ export function buildFirstLoginProfileConfirmedEmail(params: {
           <div><strong>Country:</strong> ${safeCountry}</div>
           <div><strong>National ID No.:</strong> <span style="font-family:Courier,monospace;">${safeNationalId}</span></div>
           <div><strong>Address:</strong> ${safeAddress}</div>
-          <div><strong>Preferred Payout Method:</strong> ${safePayment}</div>
+          ${safeRefEmail ? `<div><strong>Reference Email ID:</strong> <span style="font-family:Courier,monospace;">${safeRefEmail}</span></div>` : ''}
+          <div><strong>Payout Method:</strong> ${safePayment}</div>
         </td>
       </tr>
     </table>
-    <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#0D2C45;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Continue Training Modules</a>
-    </div>
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — Continue Your Training Modules',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Continue Training Modules',
+    })}
   `;
 
   return {
@@ -746,9 +839,13 @@ export function buildSalesContractInvitedEmail(params: {
     <p style="margin:0 0 16px;font-size:13px;color:#475569;">
       Signing and submitting this agreement unlocks your After-Onboarding training modules and enables CRM login clearance once verified.
     </p>
-    <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#1F6E82;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Review &amp; Sign Agreement</a>
-    </div>
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — Review & Sign Your Sales Contractor Agreement',
+      description: 'Sign in with Google and open the Sales Contract tab to enter your payout details, Google Business Profile details, and digital signature:',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Review & Sign Agreement',
+      buttonBg: '#1F6E82',
+    })}
   `;
 
   return {
@@ -922,9 +1019,14 @@ export function buildSalesContractSigningInstructionsEmail(params: {
       <li style="margin-bottom:6px;"><strong>Review &amp; Confirm All Agreement Clauses:</strong> Select India or International jurisdiction and confirm each clause.</li>
       <li><strong>Upload Signature &amp; Submit:</strong> Upload a clear image of your handwritten signature and submit. After-Onboarding modules unlock immediately upon submission, and RAC Forge CRM access unlocks once approved by our authorized signatory.</li>
     </ol>
-    <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#1F6E82;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Sign Sales Contractor Agreement Now</a>
-    </div>
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — Sign Your Sales Contractor Agreement Now',
+      description:
+        'Open the Training Portal and navigate to the Sales Contract tab. Make sure you have created your Google Business Profile (check the email with your Preliminary Certificate for the setup video link) using the exact same mobile number you provided on first login.',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Sign Sales Contractor Agreement Now',
+      buttonBg: '#1F6E82',
+    })}
   `;
 
   return {
@@ -971,9 +1073,15 @@ export function buildOverdueTrainingReminderEmail(params: {
     <p style="margin:0 0 16px;font-size:13px;color:#475569;">
       Please sign in immediately to watch the video and pass its assessment so your training record returns to active standing.
     </p>
-    <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#b91c1c;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Complete Overdue Module Now</a>
-    </div>
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — Complete Overdue Training Module Now',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Complete Overdue Module Now',
+      accentBg: '#fff1f2',
+      accentBorder: '#dc2626',
+      headingColor: '#991b1b',
+      buttonBg: '#b91c1c',
+    })}
   `;
 
   return {
@@ -1073,9 +1181,12 @@ export function buildUpcomingDueModulesEmail(params: {
     <p style="margin:0 0 16px;font-size:13px;color:#475569;">
       Please sign in to the RAC Forge Training Portal to watch your unlocked module and pass its assessment before the deadline expires.
     </p>
-    <div style="margin:20px 0;">
-      <a href="${safePortal}" style="display:inline-block;background-color:#1F6E82;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:12px 22px;border-radius:8px;">Open Upcoming Training Modules</a>
-    </div>
+    ${buildImportantLinkCallout({
+      heading: 'IMPORTANT LINK — Open Upcoming Training Modules',
+      url: TRAINING_PORTAL_URL,
+      buttonLabel: 'Open Upcoming Training Modules',
+      buttonBg: '#1F6E82',
+    })}
   `;
 
   const subject =

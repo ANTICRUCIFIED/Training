@@ -70,6 +70,7 @@ service cloud.firestore {
           ('sales' in videoData.audiences && teamAccessData().salesAccess == true) ||
           ('custom' in videoData.audiences && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true)
         )) ||
+        (('customAudienceIds' in videoData) && videoData.customAudienceIds is list && hasTeamAccessRecord() && ('customAudienceIds' in teamAccessData()) && teamAccessData().customAudienceIds is list && videoData.customAudienceIds.hasAny(teamAccessData().customAudienceIds)) ||
         (('customEmails' in videoData) && videoData.customEmails is list && userEmail() in videoData.customEmails)
       );
     }
@@ -117,13 +118,18 @@ service cloud.firestore {
 
     function isValidTeamAccess(data, emailId) {
       return data.keys().hasAll(['email', 'operationsAccess', 'salesAccess', 'updatedBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['email', 'displayName', 'operationsAccess', 'salesAccess', 'customAccess', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'operationsAccess', 'salesAccess', 'customAccess', 'customAudienceIds', 'updatedBy', 'createdAt', 'updatedAt'])
         && isValidEmailId(data.email)
         && data.email == emailId
         && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
         && data.operationsAccess is bool
         && data.salesAccess is bool
         && (!('customAccess' in data) || data.customAccess is bool)
+        && (!('customAudienceIds' in data) || (
+          data.customAudienceIds is list
+          && data.customAudienceIds.size() <= 30
+          && (data.customAudienceIds.size() == 0 || isValidId(data.customAudienceIds[0]))
+        ))
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
         && data.updatedBy == request.auth.uid
         && data.createdAt is timestamp
@@ -132,7 +138,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'legalName', 'phone', 'country', 'address', 'nationalIdNumber', 'contactEmail', 'preferredPaymentMethod', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'legalName', 'phone', 'country', 'address', 'nationalIdNumber', 'nationalIdDocumentDataUrl', 'contactEmail', 'referenceEmail', 'bankAccountNumber', 'bankIfscCode', 'paypalPaymentLink', 'preferredPaymentMethod', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.uid == userId
         && data.uid == request.auth.uid
@@ -145,7 +151,12 @@ service cloud.firestore {
         && (!('country' in data) || (data.country is string && data.country.size() <= 80))
         && (!('address' in data) || (data.address is string && data.address.size() <= 500))
         && (!('nationalIdNumber' in data) || (data.nationalIdNumber is string && data.nationalIdNumber.size() <= 80))
+        && (!('nationalIdDocumentDataUrl' in data) || isValidDataImageUrl(data.nationalIdDocumentDataUrl, 200000))
         && (!('contactEmail' in data) || isValidEmailId(data.contactEmail))
+        && (!('referenceEmail' in data) || (data.referenceEmail is string && (data.referenceEmail == '' || isValidEmailId(data.referenceEmail))))
+        && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 40))
+        && (!('bankIfscCode' in data) || (data.bankIfscCode is string && data.bankIfscCode.size() <= 16 && (data.bankIfscCode == '' || data.bankIfscCode.matches('^[A-Z]{4}0[A-Z0-9]{6}$'))))
+        && (!('paypalPaymentLink' in data) || (data.paypalPaymentLink is string && data.paypalPaymentLink.size() <= 300 && (data.paypalPaymentLink == '' || isValidHttpsUrl(data.paypalPaymentLink))))
         && (!('preferredPaymentMethod' in data) || (data.preferredPaymentMethod is string && data.preferredPaymentMethod.size() <= 200))
         && (!('onboardingProfileCompletedAt' in data) || data.onboardingProfileCompletedAt is timestamp)
         && (!('acceptedLegalAt' in data) || data.acceptedLegalAt is timestamp)
@@ -156,7 +167,7 @@ service cloud.firestore {
 
     function isValidTrainingVideo(data) {
       return data.keys().hasAll(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'certificateTrigger', 'certificateCourseTitle', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'customAudienceIds', 'customAudienceOrders', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'certificateTrigger', 'certificateCourseTitle', 'orderIndex', 'passingScore', 'questions', 'createdBy', 'createdAt', 'updatedAt'])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
         && data.description is string && data.description.size() <= 1000
         && data.driveUrl is string && data.driveUrl.size() >= 10 && data.driveUrl.size() <= 500
@@ -166,6 +177,15 @@ service cloud.firestore {
           data.audiences is list
           && data.audiences.size() <= 3
           && data.audiences.hasOnly(['operations', 'sales', 'custom'])
+        ))
+        && (!('customAudienceIds' in data) || (
+          data.customAudienceIds is list
+          && data.customAudienceIds.size() <= 30
+          && (data.customAudienceIds.size() == 0 || isValidId(data.customAudienceIds[0]))
+        ))
+        && (!('customAudienceOrders' in data) || (
+          data.customAudienceOrders is map
+          && data.customAudienceOrders.size() <= 30
         ))
         && (!('trackOrders' in data) || (
           data.trackOrders is map
@@ -218,7 +238,7 @@ service cloud.firestore {
 
     function isValidProgress(data) {
       return data.keys().hasAll(['uid', 'userEmail', 'userName', 'videoId', 'segment', 'viewCount', 'watchSeconds', 'attempts', 'bestScore', 'lastScore', 'passed', 'lastAccessedAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'userEmail', 'userName', 'videoId', 'segment', 'viewCount', 'watchSeconds', 'attempts', 'bestScore', 'lastScore', 'passed', 'completedAt', 'lastAccessedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'userEmail', 'userName', 'videoId', 'segment', 'viewCount', 'watchSeconds', 'watchedPercent', 'maxWatchedSeconds', 'lastPlaybackSeconds', 'videoDurationSeconds', 'videoFullyWatched', 'attempts', 'bestScore', 'lastScore', 'passed', 'completedAt', 'completedTrack', 'completedAudienceId', 'lastAccessedAt', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.uid == request.auth.uid
         && isValidEmailId(data.userEmail)
@@ -228,11 +248,18 @@ service cloud.firestore {
         && isValidSegment(data.segment)
         && data.viewCount is number && data.viewCount >= 0 && data.viewCount <= 100000
         && data.watchSeconds is number && data.watchSeconds >= 0 && data.watchSeconds <= 10000000
+        && (!('watchedPercent' in data) || (data.watchedPercent is number && data.watchedPercent >= 0 && data.watchedPercent <= 100))
+        && (!('maxWatchedSeconds' in data) || (data.maxWatchedSeconds is number && data.maxWatchedSeconds >= 0 && data.maxWatchedSeconds <= 1000000))
+        && (!('lastPlaybackSeconds' in data) || (data.lastPlaybackSeconds is number && data.lastPlaybackSeconds >= 0 && data.lastPlaybackSeconds <= 1000000))
+        && (!('videoDurationSeconds' in data) || (data.videoDurationSeconds is number && data.videoDurationSeconds >= 0 && data.videoDurationSeconds <= 1000000))
+        && (!('videoFullyWatched' in data) || data.videoFullyWatched is bool)
         && data.attempts is number && data.attempts >= 0 && data.attempts <= 10000
         && data.bestScore is number && data.bestScore >= 0 && data.bestScore <= 100
         && data.lastScore is number && data.lastScore >= 0 && data.lastScore <= 100
         && data.passed is bool
         && (!('completedAt' in data) || data.completedAt == null || data.completedAt is timestamp)
+        && (!('completedTrack' in data) || (data.completedTrack is string && data.completedTrack in ['', 'sales', 'operations', 'custom']))
+        && (!('completedAudienceId' in data) || (data.completedAudienceId is string && data.completedAudienceId.size() <= 128 && (data.completedAudienceId == '' || isValidId(data.completedAudienceId))))
         && data.lastAccessedAt is timestamp
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -287,7 +314,7 @@ service cloud.firestore {
 
     function isValidSalesContract(data, emailId) {
       return data.keys().hasAll(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'autoIssuedByVideoId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'uid', 'status', 'contractRefNo', 'invitedBy', 'invitedNote', 'trainingDeadline', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'nationalIdDocumentDataUrl', 'referenceEmail', 'bankAccountNumber', 'bankIfscCode', 'paypalPaymentLink', 'paymentMethod', 'gbpBusinessName', 'gbpProfileUrl', 'gbpRegisteredPhone', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'autoIssuedByVideoId', 'createdAt', 'updatedAt'])
         && isValidEmailId(data.email)
         && data.email == emailId
         && data.uid is string && data.uid.size() <= 128 && (data.uid == '' || isValidId(data.uid))
@@ -302,8 +329,15 @@ service cloud.firestore {
         && data.countryName is string && data.countryName.size() <= 80
         && data.address is string && data.address.size() <= 500
         && (!('nationalIdNumber' in data) || (data.nationalIdNumber is string && data.nationalIdNumber.size() <= 80))
+        && (!('nationalIdDocumentDataUrl' in data) || isValidDataImageUrl(data.nationalIdDocumentDataUrl, 200000))
+        && (!('referenceEmail' in data) || (data.referenceEmail is string && (data.referenceEmail == '' || isValidEmailId(data.referenceEmail))))
+        && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 40))
+        && (!('bankIfscCode' in data) || (data.bankIfscCode is string && data.bankIfscCode.size() <= 16 && (data.bankIfscCode == '' || data.bankIfscCode.matches('^[A-Z]{4}0[A-Z0-9]{6}$'))))
+        && (!('paypalPaymentLink' in data) || (data.paypalPaymentLink is string && data.paypalPaymentLink.size() <= 300 && (data.paypalPaymentLink == '' || isValidHttpsUrl(data.paypalPaymentLink))))
         && data.paymentMethod is string && data.paymentMethod.size() <= 200
         && data.gbpBusinessName is string && data.gbpBusinessName.size() <= 160
+        && (!('gbpProfileUrl' in data) || (data.gbpProfileUrl is string && data.gbpProfileUrl.size() <= 500 && (data.gbpProfileUrl == '' || isValidHttpsUrl(data.gbpProfileUrl))))
+        && (!('gbpRegisteredPhone' in data) || (data.gbpRegisteredPhone is string && data.gbpRegisteredPhone.size() <= 40))
         && isValidDataImageUrl(data.profilePhotoDataUrl, 200000)
         && data.acceptedClauses is list && data.acceptedClauses.size() <= 20
         && (data.acceptedClauses.size() == 0 || (data.acceptedClauses[0] is string && data.acceptedClauses[0].size() >= 1 && data.acceptedClauses[0].size() <= 64))
@@ -314,6 +348,48 @@ service cloud.firestore {
         && data.reviewNote is string && data.reviewNote.size() <= 500
         && (!('autoIssuedByVideoId' in data) || (data.autoIssuedByVideoId is string && data.autoIssuedByVideoId.size() <= 128 && (data.autoIssuedByVideoId == '' || isValidId(data.autoIssuedByVideoId))))
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomAudience(data) {
+      return data.keys().hasAll(['name', 'certificateTitle', 'description', 'paymentMode', 'paymentAmount', 'paymentCurrency', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'certificateTitle', 'description', 'paymentMode', 'paymentAmount', 'paymentCurrency', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.certificateTitle is string && data.certificateTitle.size() >= 2 && data.certificateTitle.size() <= 160
+        && data.description is string && data.description.size() <= 300
+        && data.paymentMode is string && data.paymentMode in ['free', 'before_course', 'before_certificate']
+        && data.paymentAmount is number && data.paymentAmount >= 0 && data.paymentAmount <= 1000000
+        && data.paymentCurrency is string && data.paymentCurrency in ['INR', 'USD']
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAudiencePayment(data, paymentId) {
+      return data.keys().hasAll(['uid', 'userEmail', 'audienceId', 'paymentMode', 'amount', 'currency', 'status', 'razorpayOrderId', 'razorpayPaymentId', 'verificationSignature', 'paidAt', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'userEmail', 'audienceId', 'paymentMode', 'amount', 'currency', 'status', 'razorpayOrderId', 'razorpayPaymentId', 'verificationSignature', 'paidAt', 'updatedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isValidEmailId(data.userEmail)
+        && isValidId(data.audienceId)
+        && paymentId == (data.uid + '_' + data.audienceId)
+        && data.paymentMode is string && data.paymentMode in ['free', 'before_course', 'before_certificate']
+        && data.amount is number && data.amount >= 0 && data.amount <= 1000000
+        && data.currency is string && data.currency in ['INR', 'USD']
+        && data.status is string && data.status in ['paid', 'waived']
+        && data.razorpayOrderId is string && data.razorpayOrderId.size() <= 128
+        && data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 128
+        && data.verificationSignature is string && data.verificationSignature.size() <= 128
+        && (data.paidAt == null || data.paidAt is timestamp)
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPortalSettings(data) {
+      return data.keys().hasAll(['gbpGuideVideoUrl', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['gbpGuideVideoUrl', 'updatedBy', 'updatedAt'])
+        && data.gbpGuideVideoUrl is string && data.gbpGuideVideoUrl.size() <= 500 && (data.gbpGuideVideoUrl == '' || isValidHttpsUrl(data.gbpGuideVideoUrl))
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 254
         && data.updatedAt is timestamp;
     }
 
@@ -350,7 +426,7 @@ service cloud.firestore {
           'createdAt'
         ])
         && data.scope is string && data.scope in ['learner', 'admin']
-        && data.collectionName is string && data.collectionName in ['users', 'videos', 'teamAccess', 'admins', 'progress', 'accessRequests', 'salesContracts']
+        && data.collectionName is string && data.collectionName in ['users', 'videos', 'teamAccess', 'admins', 'progress', 'accessRequests', 'salesContracts', 'customAudiences', 'audiencePayments', 'portalSettings']
         && data.documentId is string && data.documentId.size() >= 1 && data.documentId.size() <= 254
         && data.action is string && data.action in ['create', 'update', 'delete']
         && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
@@ -436,7 +512,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidEmailId(emailId) && !(emailId in ['sankhyayan@gmail.com', 'racforge@gmail.com']);
     }
 
-    // Team Access Allowlist (Operations, Sales, and Custom Audience Windows)
+    // Team Access Allowlist (Operations, Sales, Legacy Custom, and Named Custom Audience Windows)
     match /teamAccess/{emailId} {
       allow get: if isValidEmailId(emailId) && (isAdmin() || (isSignedIn() && emailId == userEmail()));
       allow list: if isAdmin();
@@ -448,7 +524,7 @@ service cloud.firestore {
       allow update: if isAdmin()
         && isValidEmailId(emailId)
         && isValidTeamAccess(incoming(), emailId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'operationsAccess', 'salesAccess', 'customAccess', 'updatedBy', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'operationsAccess', 'salesAccess', 'customAccess', 'customAudienceIds', 'updatedBy', 'updatedAt'])
         && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
@@ -469,7 +545,7 @@ service cloud.firestore {
       allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'legalName', 'phone', 'country', 'address', 'nationalIdNumber', 'contactEmail', 'preferredPaymentMethod', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'legalName', 'phone', 'country', 'address', 'nationalIdNumber', 'nationalIdDocumentDataUrl', 'contactEmail', 'referenceEmail', 'bankAccountNumber', 'bankIfscCode', 'paypalPaymentLink', 'preferredPaymentMethod', 'onboardingProfileCompletedAt', 'acceptedLegalAt', 'acceptedLegalVersion', 'updatedAt'])
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && (!('acceptedLegalAt' in incoming()) || incoming().acceptedLegalAt == request.time || (('acceptedLegalAt' in existing()) && incoming().acceptedLegalAt == existing().acceptedLegalAt))
@@ -491,7 +567,8 @@ service cloud.firestore {
           (existing().segment == 'custom' && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true) ||
           ('operations' in existing().audiences && teamAccessData().operationsAccess == true) ||
           ('sales' in existing().audiences && teamAccessData().salesAccess == true) ||
-          ('custom' in existing().audiences && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true)
+          ('custom' in existing().audiences && ('customAccess' in teamAccessData()) && teamAccessData().customAccess == true) ||
+          (('customAudienceIds' in existing()) && existing().customAudienceIds is list && ('customAudienceIds' in teamAccessData()) && teamAccessData().customAudienceIds is list && existing().customAudienceIds.hasAny(teamAccessData().customAudienceIds))
         ));
       allow create: if isAdmin()
         && isValidId(videoId)
@@ -502,7 +579,7 @@ service cloud.firestore {
       allow update: if isAdmin()
         && isValidId(videoId)
         && isValidTrainingVideo(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'certificateTrigger', 'certificateCourseTitle', 'orderIndex', 'passingScore', 'questions', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'driveUrl', 'driveFileId', 'segment', 'audiences', 'customAudienceIds', 'customAudienceOrders', 'trackOrders', 'onboardingStage', 'customEmails', 'pdfResources', 'completionPopupTitle', 'completionPopupText', 'completionPopupTrigger', 'certificateTrigger', 'certificateCourseTitle', 'orderIndex', 'passingScore', 'questions', 'updatedAt'])
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
@@ -538,14 +615,15 @@ service cloud.firestore {
         && (
           isAdmin()
           || (
-            incoming().diff(existing()).affectedKeys().hasOnly(['userName', 'segment', 'viewCount', 'watchSeconds', 'lastAccessedAt', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['userName', 'segment', 'viewCount', 'watchSeconds', 'watchedPercent', 'maxWatchedSeconds', 'lastPlaybackSeconds', 'videoDurationSeconds', 'videoFullyWatched', 'lastAccessedAt', 'updatedAt'])
             && incoming().passed == existing().passed
             && incoming().attempts == existing().attempts
             && incoming().bestScore == existing().bestScore
             && incoming().lastScore == existing().lastScore
+            && (!('videoFullyWatched' in existing()) || existing().videoFullyWatched == false || (('videoFullyWatched' in incoming()) && incoming().videoFullyWatched == true))
           )
           || (
-            incoming().diff(existing()).affectedKeys().hasOnly(['userName', 'segment', 'attempts', 'bestScore', 'lastScore', 'passed', 'completedAt', 'lastAccessedAt', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['userName', 'segment', 'attempts', 'bestScore', 'lastScore', 'passed', 'completedAt', 'completedTrack', 'completedAudienceId', 'watchedPercent', 'maxWatchedSeconds', 'lastPlaybackSeconds', 'videoDurationSeconds', 'videoFullyWatched', 'lastAccessedAt', 'updatedAt'])
             && incoming().attempts >= existing().attempts
             && incoming().bestScore >= existing().bestScore
             && (existing().passed == false || incoming().passed == true)
@@ -721,7 +799,32 @@ service cloud.firestore {
             && ('nationalIdNumber' in incoming())
             && incoming().nationalIdNumber is string
             && incoming().nationalIdNumber.size() >= 4
+            && ('nationalIdDocumentDataUrl' in incoming())
+            && incoming().nationalIdDocumentDataUrl is string
+            && incoming().nationalIdDocumentDataUrl.size() >= 30
             && incoming().paymentMethod.size() >= 2
+            && (
+              (
+                incoming().countryType == 'india'
+                && ('bankAccountNumber' in incoming())
+                && incoming().bankAccountNumber is string
+                && incoming().bankAccountNumber.size() >= 6
+                && ('bankIfscCode' in incoming())
+                && incoming().bankIfscCode is string
+                && incoming().bankIfscCode.matches('^[A-Z]{4}0[A-Z0-9]{6}$')
+              )
+              || (
+                incoming().countryType == 'international'
+                && ('paypalPaymentLink' in incoming())
+                && isValidHttpsUrl(incoming().paypalPaymentLink)
+              )
+            )
+            && incoming().gbpBusinessName.size() >= 2
+            && ('gbpProfileUrl' in incoming())
+            && isValidHttpsUrl(incoming().gbpProfileUrl)
+            && ('gbpRegisteredPhone' in incoming())
+            && incoming().gbpRegisteredPhone is string
+            && incoming().gbpRegisteredPhone.size() >= 6
             && incoming().profilePhotoDataUrl.size() >= 30
             && incoming().signatureDataUrl.size() >= 30
             && incoming().acceptedClauses.size() >= 8
@@ -729,10 +832,98 @@ service cloud.firestore {
             && incoming().reviewedBy == ''
             && incoming().reviewedAt == null
             && incoming().reviewNote == ''
-            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'status', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'paymentMethod', 'gbpBusinessName', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'status', 'fullName', 'phone', 'countryType', 'countryName', 'address', 'nationalIdNumber', 'nationalIdDocumentDataUrl', 'referenceEmail', 'bankAccountNumber', 'bankIfscCode', 'paypalPaymentLink', 'paymentMethod', 'gbpBusinessName', 'gbpProfileUrl', 'gbpRegisteredPhone', 'profilePhotoDataUrl', 'acceptedClauses', 'signatureDataUrl', 'submittedAt', 'reviewedBy', 'reviewedAt', 'reviewNote', 'updatedAt'])
           )
         );
       allow delete: if isBootstrapAdmin() && isValidEmailId(emailId);
+    }
+
+    // Unlimited Named Custom Audiences (Custom Certificate Titles + Optional Razorpay Paywall)
+    match /customAudiences/{audienceId} {
+      allow get: if isValidId(audienceId) && (
+        isAdmin()
+        || (
+          isSignedIn()
+          && hasTeamAccessRecord()
+          && ('customAudienceIds' in teamAccessData())
+          && teamAccessData().customAudienceIds is list
+          && audienceId in teamAccessData().customAudienceIds
+        )
+      );
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(audienceId)
+        && isValidCustomAudience(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(audienceId)
+        && isValidCustomAudience(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'certificateTitle', 'description', 'paymentMode', 'paymentAmount', 'paymentCurrency', 'updatedAt'])
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(audienceId);
+    }
+
+    // Custom Audience Payment & Admin Waiver Records
+    match /audiencePayments/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        isAdmin()
+        || (isSignedIn() && (resource == null ? paymentId.matches('^' + request.auth.uid + '_.+$') : existing().uid == request.auth.uid))
+      );
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isValidId(paymentId)
+        && isValidAudiencePayment(incoming(), paymentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isSignedIn()
+            && incoming().uid == request.auth.uid
+            && incoming().userEmail == userEmail()
+            && incoming().status == 'paid'
+            && incoming().razorpayOrderId.size() >= 6
+            && incoming().razorpayPaymentId.size() >= 6
+            && isValidSha256(incoming().verificationSignature)
+            && incoming().paidAt == request.time
+            && incoming().updatedBy == userEmail()
+          )
+        );
+      allow update: if isValidId(paymentId)
+        && isValidAudiencePayment(incoming(), paymentId)
+        && incoming().uid == existing().uid
+        && incoming().userEmail == existing().userEmail
+        && incoming().audienceId == existing().audienceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isSignedIn()
+            && existing().uid == request.auth.uid
+            && incoming().status == 'paid'
+            && incoming().razorpayOrderId.size() >= 6
+            && incoming().razorpayPaymentId.size() >= 6
+            && isValidSha256(incoming().verificationSignature)
+            && incoming().paidAt == request.time
+            && incoming().updatedBy == userEmail()
+          )
+        );
+      allow delete: if isAdmin() && isValidId(paymentId);
+    }
+
+    // Global Portal Settings (e.g. Google Business Profile Setup Tutorial Video URL)
+    match /portalSettings/{settingId} {
+      allow get: if isValidId(settingId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(settingId)
+        && isValidPortalSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     // Zero-PII Cross-Project CRM Contract Approval Lookup (keyed by SHA-256 hex of lowercase email)
@@ -755,7 +946,7 @@ service cloud.firestore {
         && isValidBackupSnapshot(incoming())
         && incoming().actorUid == request.auth.uid
         && incoming().actorEmail == userEmail()
-        && (isAdmin() || (incoming().scope == 'learner' && incoming().collectionName in ['users', 'progress', 'accessRequests', 'salesContracts'] && incoming().action in ['create', 'update']))
+        && (isAdmin() || (incoming().scope == 'learner' && incoming().collectionName in ['users', 'progress', 'accessRequests', 'salesContracts', 'audiencePayments'] && incoming().action in ['create', 'update']))
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if false;

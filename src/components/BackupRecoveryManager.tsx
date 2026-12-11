@@ -63,6 +63,9 @@ const COLLECTION_LABELS: Record<BackupCollectionName, string> = {
   teamAccess: 'Team Access',
   admins: 'Administrators',
   accessRequests: 'BDM Access Requests',
+  customAudiences: 'Custom Audiences',
+  audiencePayments: 'Audience Payments',
+  portalSettings: 'Portal Settings',
 };
 
 function formatTimestamp(ts: BackupSnapshotRecord['createdAt']): string {

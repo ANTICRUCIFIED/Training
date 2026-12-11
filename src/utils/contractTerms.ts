@@ -34,8 +34,8 @@ const CORE_CLAUSES: ContractClauseItem[] = [
     number: '03',
     title: 'Mandatory Google Business Profile ("in partnership with RAC Forge Pvt. Ltd.")',
     summary:
-      'I agree that creating and maintaining an active, verified Google Business Profile (GBP) is a mandatory requirement of this sales contract. The profile must list reachable email IDs and phone numbers and must explicitly include the statement "in partnership with RAC Forge Pvt. Ltd." in its public business description.',
-    confirmationLabel: 'I commit to creating and maintaining a Google Business Profile with reachable contacts stating "in partnership with RAC Forge Pvt. Ltd.".',
+      'I agree that creating and maintaining an active, verified Google Business Profile (GBP) is a mandatory requirement of this sales contract. The profile must list reachable email IDs and the registered mobile number provided during portal onboarding, and must explicitly include the statement "in partnership with RAC Forge Pvt. Ltd." in its public business description.',
+    confirmationLabel: 'I commit to creating and maintaining a Google Business Profile with reachable contacts (matching my registered mobile number) stating "in partnership with RAC Forge Pvt. Ltd.".',
     jurisdiction: 'all',
   },
   {
@@ -68,10 +68,10 @@ const CORE_CLAUSES: ContractClauseItem[] = [
   {
     id: 'payment_schedule',
     number: '07',
-    title: 'Payout Cycle & Preferred Payment Method (PayPal)',
+    title: 'Payout Cycle & Verified Payout Account',
     summary:
-      'I acknowledge and agree that all approved commissions, retainers, or contractual payouts earned under this agreement will be released once or twice per calendar month via PayPal (the mutually agreed and preferred payment method of RAC Forge Pvt. Ltd.), or another payment method expressly agreed in writing, subject to verification of closed/delivered business.',
-    confirmationLabel: 'I agree that payments will be released once or twice monthly via PayPal (preferred & mutually agreed payment method).',
+      'I acknowledge and agree that all approved commissions, retainers, or contractual payouts earned under this agreement will be released once or twice per calendar month to my verified payout account (Indian Bank Account + IFSC Code for contractors in India, or PayPal Payment Link for international contractors), subject to verification of closed/delivered business.',
+    confirmationLabel: 'I agree that payments will be released once or twice monthly to my verified payout account (India Bank/IFSC or International PayPal).',
     jurisdiction: 'all',
   },
   {
@@ -130,8 +130,29 @@ const INTERNATIONAL_CLAUSES: ContractClauseItem[] = [
 export function getContractClausesForCountry(
   countryType: ContractCountryType,
 ): ContractClauseItem[] {
+  const coreWithCountryPayout = CORE_CLAUSES.map((clause) => {
+    if (clause.id !== 'payment_schedule') return clause;
+    if (countryType === 'india') {
+      return {
+        ...clause,
+        title: 'Payout Cycle & Verified India Bank Transfer (Account Number + IFSC)',
+        summary:
+          'I acknowledge and agree that all approved commissions, retainers, or contractual payouts earned under this agreement will be released once or twice per calendar month via Indian Bank Transfer (NEFT/IMPS/RTGS) to the Bank Account Number and IFSC Code provided in this agreement, subject to verification of closed/delivered business.',
+        confirmationLabel:
+          'I agree that payments will be released once or twice monthly via Bank Transfer to my verified Indian Bank Account & IFSC Code.',
+      };
+    }
+    return {
+      ...clause,
+      title: 'Payout Cycle & Preferred International Payment Method (PayPal)',
+      summary:
+        'I acknowledge and agree that all approved commissions, retainers, or contractual payouts earned under this agreement will be released once or twice per calendar month via my verified PayPal payment link (the mutually agreed and preferred international payment method of RAC Forge Pvt. Ltd.), subject to verification of closed/delivered business.',
+      confirmationLabel:
+        'I agree that payments will be released once or twice monthly via my verified PayPal payment link.',
+    };
+  });
   return [
-    ...CORE_CLAUSES,
+    ...coreWithCountryPayout,
     ...(countryType === 'india' ? INDIA_CLAUSES : INTERNATIONAL_CLAUSES),
   ];
 }
@@ -239,17 +260,31 @@ Add a server-side POST /api/training/webhook endpoint in CRM server.ts:
 1. Verify header "X-Racforge-Sync-Secret" against process.env.RACFORGE_SYNC_SECRET using crypto.timingSafeEqual (add RACFORGE_SYNC_SECRET= to .env.example).
 2. Accept JSON payloads with:
    {
-     "eventType": "first_login_profile_completed" | "team_access_updated" | "certificate_issued" | "sales_contract_updated" | "full_sync",
+     "eventType": "first_login_profile_completed" | "team_access_updated" | "certificate_issued" | "sales_contract_updated" | "audience_payment_completed" | "full_sync",
      "email": string,
      "fullName"?: string,
      "phone"?: string,
      "country"?: string,
      "address"?: string,
      "nationalIdNumber"?: string,
+     "referenceEmail"?: string,
+     "payoutType"?: "india_bank" | "international_paypal" | "pending",
+     "bankAccountNumber"?: string,
+     "bankIfscCode"?: string,
+     "paypalPaymentLink"?: string,
      "preferredPaymentMethod"?: string,
+     "gbpBusinessName"?: string,
+     "gbpProfileUrl"?: string,
+     "gbpRegisteredPhone"?: string,
      "operationsAccess"?: boolean,
      "salesAccess"?: boolean,
      "customAccess"?: boolean,
+     "customAudienceIds"?: string[],
+     "customAudienceNames"?: string[],
+     "audienceName"?: string,
+     "paymentStatus"?: "paid" | "waived",
+     "paymentAmount"?: number,
+     "paymentCurrency"?: "INR" | "USD",
      "contractStatus"?: "invited" | "submitted" | "approved" | "changes_requested",
      "contractRefNo"?: string,
      "certificateType"?: "preliminary" | "course_completion",
@@ -258,5 +293,5 @@ Add a server-side POST /api/training/webhook endpoint in CRM server.ts:
      "issueDate"?: string,
      "syncedAt": string
    }
-3. Upsert into CRM's Firestore collection "trainedPersonnel/{email}" (and link to CRM user directory / BDM team profile UI) so CRM automatically displays each BDM/Operations member's verified legal name, phone, country, National ID, address, payout method, earned certificate IDs, and contract status without re-typing anything.`;
+3. Upsert into CRM's Firestore collection "trainedPersonnel/{email}" (and link to CRM user directory / BDM team profile UI) so CRM automatically displays each BDM/Operations member's verified legal name, phone, country, National ID, address, optional reference email, structured India Bank/IFSC or International PayPal payout details, Google Business Profile name/link/registered phone, custom audience memberships, payment status, earned certificate IDs, and contract status without re-typing anything.`;
 }

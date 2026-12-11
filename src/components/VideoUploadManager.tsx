@@ -30,12 +30,15 @@ import {
   createTrainingVideo,
   deleteTrainingVideo,
   findOrderClashes,
+  getVideoOrderForCustomAudience,
   getVideoOrderForTrack,
   isValidEmail,
   normalizeEmail,
   shiftConflictingVideosDown,
+  sortTrainingVideosForCustomAudience,
   sortTrainingVideosForTrack,
   updateTrainingVideo,
+  videoBelongsToCustomAudience,
   videoUsesCustomTrack,
   type OrderClash,
   type SaveVideoInput,
@@ -44,6 +47,7 @@ import {
   BLUEPRINT_LIMITS,
   type CertificateTrigger,
   type CompletionPopupTrigger,
+  type CustomAudienceRecord,
   type OnboardingStage,
   type PdfResource,
   type QuizQuestion,
@@ -68,6 +72,7 @@ interface VideoUploadManagerProps {
   videos: TrainingVideo[];
   teamAccessList: TeamAccessRecord[];
   salesContracts?: SalesContractRecord[];
+  customAudiences?: CustomAudienceRecord[];
   adminUid: string;
 }
 
@@ -90,7 +95,10 @@ export function formatStageLabel(stage: OnboardingStage): string {
   return stage === 'post_onboarding' ? 'After Onboarding' : 'Before Onboarding';
 }
 
-export function formatVideoAudiencesSummary(video: TrainingVideo): string {
+export function formatVideoAudiencesSummary(
+  video: TrainingVideo,
+  customAudiences: CustomAudienceRecord[] = [],
+): string {
   const parts: string[] = [];
   if (video.audiences.includes('operations')) {
     parts.push(`Ops (#${getVideoOrderForTrack(video, 'operations')})`);
@@ -100,6 +108,13 @@ export function formatVideoAudiencesSummary(video: TrainingVideo): string {
   }
   if (video.audiences.includes('custom')) {
     parts.push(`Custom Window (#${getVideoOrderForTrack(video, 'custom')})`);
+  }
+  const audIds = video.customAudienceIds ?? [];
+  for (const audId of audIds) {
+    const aud = customAudiences.find((a) => a.id === audId);
+    parts.push(
+      `${aud ? aud.name : audId} (#${getVideoOrderForCustomAudience(video, audId)})`,
+    );
   }
   if (video.customEmails.length > 0) {
     const emailLabel = `${video.customEmails.length} email${video.customEmails.length === 1 ? '' : 's'}`;
@@ -130,10 +145,28 @@ function getNextOrderForTrack(
   return maxOrd + 1;
 }
 
+function getNextOrderForCustomAudience(
+  videos: TrainingVideo[],
+  onboardingStage: OnboardingStage,
+  audienceId: string,
+  excludeVideoId?: string | null,
+): number {
+  let maxOrd = 0;
+  for (const v of videos) {
+    if (excludeVideoId && v.id === excludeVideoId) continue;
+    if (v.onboardingStage !== onboardingStage) continue;
+    if (!videoBelongsToCustomAudience(v, audienceId)) continue;
+    const ord = getVideoOrderForCustomAudience(v, audienceId);
+    if (ord > maxOrd) maxOrd = ord;
+  }
+  return maxOrd + 1;
+}
+
 export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   videos,
   teamAccessList,
   salesContracts = [],
+  customAudiences = [],
   adminUid,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -148,6 +181,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
   const [includeSales, setIncludeSales] = useState<boolean>(false);
   const [includeCustomWindow, setIncludeCustomWindow] = useState<boolean>(false);
   const [includeSpecificEmails, setIncludeSpecificEmails] = useState<boolean>(false);
+  const [selectedCustomAudienceIds, setSelectedCustomAudienceIds] = useState<string[]>([]);
+  const [customAudienceOrders, setCustomAudienceOrders] = useState<Record<string, number>>({});
 
   const [opsOrder, setOpsOrder] = useState<number>(() =>
     getNextOrderForTrack(videos, 'pre_onboarding', 'operations'),
@@ -199,7 +234,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
 
   // Library filters
   const [segmentFilter, setSegmentFilter] = useState<
-    'all' | 'operations' | 'sales' | 'both' | 'custom'
+    'all' | 'operations' | 'sales' | 'both' | 'custom' | `custom_audience:${string}`
   >('all');
   const [stageFilter, setStageFilter] = useState<'all' | OnboardingStage>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -261,8 +296,11 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
             : ['placeholder@racforge.com']
           : [],
         trackOrders,
+        customAudienceIds: selectedCustomAudienceIds,
+        customAudienceOrders,
       },
       editingId,
+      customAudiences,
     );
   }, [
     videos,
@@ -276,19 +314,22 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     salesOrder,
     customOrder,
     parsedCustomEmails.valid,
+    selectedCustomAudienceIds,
+    customAudienceOrders,
     editingId,
+    customAudiences,
   ]);
 
   const opsClashes = useMemo(
-    () => liveClashes.filter((c) => c.track === 'operations'),
+    () => liveClashes.filter((c) => c.track === 'operations' && !c.customAudienceId),
     [liveClashes],
   );
   const salesClashes = useMemo(
-    () => liveClashes.filter((c) => c.track === 'sales'),
+    () => liveClashes.filter((c) => c.track === 'sales' && !c.customAudienceId),
     [liveClashes],
   );
   const customClashes = useMemo(
-    () => liveClashes.filter((c) => c.track === 'custom'),
+    () => liveClashes.filter((c) => c.track === 'custom' && !c.customAudienceId),
     [liveClashes],
   );
 
@@ -304,11 +345,19 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
         return false;
       }
       if (segmentFilter === 'custom' && !videoUsesCustomTrack(v)) return false;
+      if (segmentFilter.startsWith('custom_audience:')) {
+        const audId = segmentFilter.slice('custom_audience:'.length);
+        if (!videoBelongsToCustomAudience(v, audId)) return false;
+      }
       if (stageFilter !== 'all' && v.onboardingStage !== stageFilter) return false;
       if (q && !v.title.toLowerCase().includes(q)) return false;
       return true;
     });
 
+    if (segmentFilter.startsWith('custom_audience:')) {
+      const audId = segmentFilter.slice('custom_audience:'.length);
+      return sortTrainingVideosForCustomAudience(list, audId);
+    }
     if (segmentFilter === 'operations' || segmentFilter === 'sales' || segmentFilter === 'custom') {
       return sortTrainingVideosForTrack(list, segmentFilter);
     }
@@ -327,6 +376,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     setIncludeSales(false);
     setIncludeCustomWindow(false);
     setIncludeSpecificEmails(false);
+    setSelectedCustomAudienceIds([]);
+    setCustomAudienceOrders({});
     setOpsOrder(getNextOrderForTrack(nextVideos, 'pre_onboarding', 'operations'));
     setSalesOrder(getNextOrderForTrack(nextVideos, 'pre_onboarding', 'sales'));
     setCustomOrder(getNextOrderForTrack(nextVideos, 'pre_onboarding', 'custom'));
@@ -370,6 +421,13 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     setIncludeSales(hasSales);
     setIncludeCustomWindow(hasCustomWin);
     setIncludeSpecificEmails(hasEmails);
+    const loadedAudIds = video.customAudienceIds ?? [];
+    setSelectedCustomAudienceIds(loadedAudIds);
+    const loadedAudOrders: Record<string, number> = {};
+    for (const audId of loadedAudIds) {
+      loadedAudOrders[audId] = getVideoOrderForCustomAudience(video, audId);
+    }
+    setCustomAudienceOrders(loadedAudOrders);
 
     setOpsOrder(
       hasOps
@@ -448,12 +506,33 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
     });
   };
 
+  const handleToggleNamedAudience = (audienceId: string) => {
+    setSelectedCustomAudienceIds((prev) => {
+      const exists = prev.includes(audienceId);
+      if (exists) {
+        return prev.filter((id) => id !== audienceId);
+      }
+      setCustomAudienceOrders((prevOrders) => ({
+        ...prevOrders,
+        [audienceId]:
+          prevOrders[audienceId] ??
+          getNextOrderForCustomAudience(videos, onboardingStage, audienceId, editingId),
+      }));
+      return [...prev, audienceId];
+    });
+  };
+
   const handleStageChange = (nextStage: OnboardingStage) => {
     setOnboardingStage(nextStage);
     if (!editingId) {
       setOpsOrder(getNextOrderForTrack(videos, nextStage, 'operations'));
       setSalesOrder(getNextOrderForTrack(videos, nextStage, 'sales'));
       setCustomOrder(getNextOrderForTrack(videos, nextStage, 'custom'));
+      const refreshedOrders: Record<string, number> = {};
+      for (const audId of selectedCustomAudienceIds) {
+        refreshedOrders[audId] = getNextOrderForCustomAudience(videos, nextStage, audId);
+      }
+      setCustomAudienceOrders(refreshedOrders);
     }
   };
 
@@ -590,7 +669,11 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
         });
       }
       const targetEmails = collectAuthorizedEmailsForVideo(
-        { audiences: payload.audiences, customEmails: payload.customEmails },
+        {
+          audiences: payload.audiences,
+          customEmails: payload.customEmails,
+          customAudienceIds: payload.customAudienceIds,
+        },
         teamAccessList,
       );
 
@@ -610,6 +693,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           if (norm) memberByEmail.set(norm, member);
         }
         const customEmailSet = new Set(payload.customEmails.map((e) => normalizeEmail(e)));
+        const payloadNamedAudIds = payload.customAudienceIds ?? [];
 
         emailNotificationTargets = targetEmails.filter((email) => {
           const norm = normalizeEmail(email);
@@ -621,7 +705,11 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
           const eligibleViaCustom = Boolean(
             payload.audiences.includes('custom') && member?.customAccess,
           );
-          if (eligibleViaOps || eligibleViaCustom) return true;
+          const eligibleViaNamedAudience = Boolean(
+            payloadNamedAudIds.length > 0 &&
+              (member?.customAudienceIds ?? []).some((id) => payloadNamedAudIds.includes(id)),
+          );
+          if (eligibleViaOps || eligibleViaCustom || eligibleViaNamedAudience) return true;
 
           const eligibleViaSales = Boolean(
             payload.audiences.includes('sales') && member?.salesAccess,
@@ -691,10 +779,16 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
       return;
     }
 
-    if (!includeOps && !includeSales && !includeCustomWindow && !includeSpecificEmails) {
+    if (
+      !includeOps &&
+      !includeSales &&
+      !includeCustomWindow &&
+      !includeSpecificEmails &&
+      selectedCustomAudienceIds.length === 0
+    ) {
       setFormMessage({
         type: 'error',
-        text: 'Select at least one audience window (Operations, Sales, Custom Audience Window, or Specific Email IDs).',
+        text: 'Select at least one audience window (Operations, Sales, Custom Audience Window, a Named Custom Audience, or Specific Email IDs).',
       });
       return;
     }
@@ -733,6 +827,14 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
       trackOrders.custom = Math.max(0, Math.min(10000, Math.trunc(Number(customOrder) || 1)));
     }
 
+    const sanitizedCustomAudienceOrders: Record<string, number> = {};
+    for (const audId of selectedCustomAudienceIds) {
+      sanitizedCustomAudienceOrders[audId] = Math.max(
+        0,
+        Math.min(10000, Math.trunc(Number(customAudienceOrders[audId]) || 1)),
+      );
+    }
+
     const payload: SaveVideoInput = {
       title: title.trim(),
       description: description.trim(),
@@ -740,6 +842,8 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
       driveFileId: extractedDriveId,
       audiences,
       trackOrders,
+      customAudienceIds: selectedCustomAudienceIds,
+      customAudienceOrders: sanitizedCustomAudienceOrders,
       onboardingStage,
       customEmails: includeSpecificEmails ? parsedCustomEmails.valid : [],
       pdfResources,
@@ -753,7 +857,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
       questions,
     };
 
-    const clashes = findOrderClashes(videos, payload, editingId);
+    const clashes = findOrderClashes(videos, payload, editingId, customAudiences);
     if (clashes.length > 0) {
       setClashModal({ payload, clashes });
       return;
@@ -1198,6 +1302,91 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* 4. Named Custom Audiences */}
+                {customAudiences.length > 0 && (
+                  <div className="p-3 rounded-lg border border-slate-200 bg-white space-y-2.5">
+                    <div>
+                      <span className="text-xs font-semibold text-slate-900 block">
+                        Named Custom Audiences ({customAudiences.length})
+                      </span>
+                      <span className="text-[11px] text-slate-500">
+                        Assign this module to any custom audience with its own order number and
+                        custom certificate title
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {customAudiences.map((aud) => {
+                        const checked = selectedCustomAudienceIds.includes(aud.id);
+                        const audOrder =
+                          customAudienceOrders[aud.id] ??
+                          getNextOrderForCustomAudience(videos, onboardingStage, aud.id, editingId);
+                        const audClashes = liveClashes.filter(
+                          (c) => c.customAudienceId === aud.id,
+                        );
+                        return (
+                          <div
+                            key={aud.id}
+                            className={`p-2.5 rounded-lg border transition-colors ${
+                              checked
+                                ? 'bg-teal-50/30 border-[#1F6E82]/50'
+                                : 'bg-slate-50/70 border-slate-200'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="flex items-center gap-2 cursor-pointer select-none min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => handleToggleNamedAudience(aud.id)}
+                                  className="w-4 h-4 accent-[#0D2C45] rounded cursor-pointer shrink-0"
+                                />
+                                <div className="min-w-0">
+                                  <span className="text-xs font-semibold text-slate-900 block truncate">
+                                    {aud.name}
+                                  </span>
+                                  <span className="text-[11px] text-slate-500 block truncate">
+                                    Cert: {aud.certificateTitle}
+                                  </span>
+                                </div>
+                              </label>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <label className="text-[11px] text-slate-600 whitespace-nowrap">
+                                  Order #
+                                </label>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={10000}
+                                  disabled={!checked}
+                                  value={audOrder}
+                                  onChange={(e) =>
+                                    setCustomAudienceOrders((prev) => ({
+                                      ...prev,
+                                      [aud.id]: Number(e.target.value),
+                                    }))
+                                  }
+                                  className="w-16 px-2 py-1 text-xs bg-white border border-slate-200 rounded-md font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#1F6E82] disabled:opacity-40"
+                                />
+                              </div>
+                            </div>
+                            {checked && audClashes.length > 0 && (
+                              <p className="mt-1.5 text-[11px] text-amber-800 flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                                <span>
+                                  Order #{audOrder} clashes with:{' '}
+                                  <strong>
+                                    {audClashes.map((c) => `"${c.existingVideoTitle}"`).join(', ')}
+                                  </strong>
+                                </span>
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1686,6 +1875,10 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                   { id: 'sales', label: 'Sales' },
                   { id: 'both', label: 'Ops & Sales' },
                   { id: 'custom', label: 'Custom Audience' },
+                  ...customAudiences.map((aud) => ({
+                    id: `custom_audience:${aud.id}` as const,
+                    label: aud.name,
+                  })),
                 ] as const
               ).map((tab) => (
                 <button
@@ -1778,7 +1971,7 @@ export const VideoUploadManager: React.FC<VideoUploadManagerProps> = ({
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-700">
                         <p className="font-mono tabular-nums">
-                          {formatVideoAudiencesSummary(video)}
+                          {formatVideoAudiencesSummary(video, customAudiences)}
                         </p>
                         {video.customEmails.length > 0 && (
                           <p className="text-slate-400 truncate max-w-xs mt-0.5">

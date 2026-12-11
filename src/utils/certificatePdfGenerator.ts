@@ -1,5 +1,11 @@
 import { jsPDF } from 'jspdf';
-import type { TrackSegment } from '../types';
+import type {
+  CustomAudienceRecord,
+  TeamAccessRecord,
+  TrackSegment,
+  TrainingVideo,
+  UserVideoProgress,
+} from '../types';
 import {
   DEFAULT_COURSE_CERTIFICATE_TITLE,
   RACFORGE_LOGO_URL,
@@ -58,10 +64,132 @@ export function resolveCertificateRoleKey(
   return 'operations';
 }
 
+export interface ResolvedCertificateAudience {
+  roleKey: CertificateRoleKey;
+  customCertificateTitle?: string;
+  audienceId?: string;
+  audienceName?: string;
+}
+
+/**
+ * Resolves the certificate title/role for any learner email based on their audience memberships.
+ * When an email belongs to multiple audiences, selects the most recently completed training audience.
+ */
+export function resolveCertificateAudienceFromHistory(params: {
+  activeTrack?: TrackSegment;
+  activeCustomAudience?: CustomAudienceRecord | null;
+  videoAudiences?: TrackSegment[];
+  teamAccess?: TeamAccessRecord | null;
+  customAudiences?: CustomAudienceRecord[];
+  userProgress?: Record<string, UserVideoProgress>;
+  videos?: TrainingVideo[];
+  isAdmin?: boolean;
+}): ResolvedCertificateAudience {
+  const {
+    activeTrack,
+    activeCustomAudience,
+    videoAudiences,
+    teamAccess,
+    customAudiences = [],
+    userProgress = {},
+    videos = [],
+    isAdmin = false,
+  } = params;
+
+  const audienceById = new Map<string, CustomAudienceRecord>();
+  customAudiences.forEach((a) => audienceById.set(a.id, a));
+
+  const memberAudienceIds = new Set<string>(teamAccess?.customAudienceIds ?? []);
+  const canUseAudience = (audId: string): boolean =>
+    Boolean(audId && audienceById.has(audId) && (isAdmin || memberAudienceIds.has(audId)));
+
+  // 1. If the learner just completed inside a specific Named Custom Audience window, use it directly
+  if (activeCustomAudience) {
+    return {
+      roleKey: 'operations',
+      customCertificateTitle: activeCustomAudience.certificateTitle || activeCustomAudience.name,
+      audienceId: activeCustomAudience.id,
+      audienceName: activeCustomAudience.name,
+    };
+  }
+
+  // 2. If the learner belongs to multiple audiences (or is viewing a shared track), resolve by most recently completed training
+  const passedRecords = Object.values(userProgress)
+    .filter((p) => p.passed)
+    .sort((a, b) => {
+      const aMs = a.completedAt?.toMillis?.() ?? a.lastAccessedAt?.toMillis?.() ?? 0;
+      const bMs = b.completedAt?.toMillis?.() ?? b.lastAccessedAt?.toMillis?.() ?? 0;
+      return bMs - aMs;
+    });
+
+  const videoById = new Map<string, TrainingVideo>();
+  videos.forEach((v) => videoById.set(v.id, v));
+
+  for (const rec of passedRecords) {
+    if (rec.completedAudienceId && canUseAudience(rec.completedAudienceId)) {
+      const aud = audienceById.get(rec.completedAudienceId)!;
+      return {
+        roleKey: 'operations',
+        customCertificateTitle: aud.certificateTitle || aud.name,
+        audienceId: aud.id,
+        audienceName: aud.name,
+      };
+    }
+    if (rec.completedTrack === 'sales' && (isAdmin || teamAccess?.salesAccess || activeTrack === 'sales')) {
+      return { roleKey: 'sales', audienceName: 'Sales Team (BDM)' };
+    }
+    if (
+      rec.completedTrack === 'operations' &&
+      (isAdmin || teamAccess?.operationsAccess || activeTrack === 'operations')
+    ) {
+      return { roleKey: 'operations', audienceName: 'Operations Team' };
+    }
+    const vid = videoById.get(rec.videoId);
+    if (vid?.customAudienceIds && vid.customAudienceIds.length > 0) {
+      const matchedAudId = vid.customAudienceIds.find((id) => canUseAudience(id));
+      if (matchedAudId) {
+        const aud = audienceById.get(matchedAudId)!;
+        return {
+          roleKey: 'operations',
+          customCertificateTitle: aud.certificateTitle || aud.name,
+          audienceId: aud.id,
+          audienceName: aud.name,
+        };
+      }
+    }
+  }
+
+  // 3. Fallback: active track or user's first custom audience membership
+  if (activeTrack === 'sales') {
+    return { roleKey: 'sales', audienceName: 'Sales Team (BDM)' };
+  }
+  if (activeTrack === 'operations') {
+    return { roleKey: 'operations', audienceName: 'Operations Team' };
+  }
+  for (const audId of memberAudienceIds) {
+    const aud = audienceById.get(audId);
+    if (aud) {
+      return {
+        roleKey: 'operations',
+        customCertificateTitle: aud.certificateTitle || aud.name,
+        audienceId: aud.id,
+        audienceName: aud.name,
+      };
+    }
+  }
+
+  const fallbackRole = resolveCertificateRoleKey(activeTrack, videoAudiences);
+  return {
+    roleKey: fallbackRole,
+    audienceName: fallbackRole === 'sales' ? 'Sales Team (BDM)' : 'Operations Team',
+  };
+}
+
 export function getCertificateDisplayDetails(params: {
   certificateType: CertificateKind;
   roleKey: CertificateRoleKey;
   courseTitle?: string;
+  customCertificateTitle?: string;
 }): {
   mainTitle: string;
   roleBanner: string;
@@ -71,7 +199,33 @@ export function getCertificateDisplayDetails(params: {
 } {
   const roleInfo = CERTIFICATE_ROLE_CONFIG[params.roleKey] ?? CERTIFICATE_ROLE_CONFIG.operations;
   const isPreliminary = params.certificateType === 'preliminary';
-  const resolvedCourse = (params.courseTitle ?? '').trim() || roleInfo.defaultCourseTitle;
+  const customTitle = (params.customCertificateTitle ?? '').trim();
+  const resolvedCourse =
+    (params.courseTitle ?? '').trim() || customTitle || roleInfo.defaultCourseTitle;
+
+  if (customTitle) {
+    const customSlug =
+      customTitle
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_|_$/g, '')
+        .slice(0, 24) || 'Custom';
+    if (isPreliminary) {
+      return {
+        mainTitle: 'PRELIMINARY TRAINING CERTIFICATE',
+        roleBanner: customTitle.toUpperCase(),
+        resolvedCourse,
+        citation: `for successfully completing all required Preliminary Training modules and passing the mandatory competency assessments for ${customTitle} with ${COMPANY_LEGAL_NAME}.`,
+        fileSlug: `Preliminary_${customSlug}`,
+      };
+    }
+    return {
+      mainTitle: 'COURSE COMPLETION CERTIFICATE',
+      roleBanner: customTitle.toUpperCase(),
+      resolvedCourse,
+      citation: `for successfully completing the ${resolvedCourse} program, fulfilling all sequential curriculum modules, and passing all required assessments conducted by ${COMPANY_LEGAL_NAME}.`,
+      fileSlug: `Course_Completion_${customSlug}`,
+    };
+  }
 
   if (isPreliminary) {
     return {
@@ -95,6 +249,8 @@ export function getCertificateDisplayDetails(params: {
 export interface CertificatePdfParams {
   certificateType: CertificateKind;
   roleKey?: CertificateRoleKey;
+  customCertificateTitle?: string;
+  audienceName?: string;
   recipientName: string;
   recipientEmail: string;
   certificateId: string;
@@ -108,10 +264,18 @@ export function buildCertificateId(
   videoId: string,
   certificateType: CertificateKind,
   roleKey: CertificateRoleKey = 'operations',
+  customAudienceSlug?: string,
 ): string {
   const stagePrefix = certificateType === 'preliminary' ? 'PRE' : 'COMP';
-  const rolePrefix = roleKey === 'sales' ? 'IBDM' : 'RACE';
-  const combined = `${uid}_${videoId}_${certificateType}_${roleKey}`;
+  const rolePrefix = customAudienceSlug
+    ? customAudienceSlug
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .toUpperCase()
+        .slice(0, 4) || 'CUST'
+    : roleKey === 'sales'
+      ? 'IBDM'
+      : 'RACE';
+  const combined = `${uid}_${videoId}_${certificateType}_${roleKey}_${customAudienceSlug || ''}`;
   let hash = 2166136261;
   for (let i = 0; i < combined.length; i += 1) {
     hash ^= combined.charCodeAt(i);
@@ -150,6 +314,7 @@ async function buildCertificatePdfDoc(params: CertificatePdfParams): Promise<{
     certificateType: params.certificateType,
     roleKey,
     courseTitle: params.courseTitle,
+    customCertificateTitle: params.customCertificateTitle,
   });
 
   // Color palette — deep institutional navy + executive teal (preliminary) / brushed gold (completion)

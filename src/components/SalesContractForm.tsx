@@ -4,18 +4,26 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   FileCheck2,
   FileSignature,
   Globe,
   ImagePlus,
+  Link2,
+  Mail,
   MapPin,
+  Phone,
   ShieldCheck,
   Upload,
   User as UserIcon,
+  Users,
+  Video,
+  Wallet,
 } from 'lucide-react';
 import { submitSalesContract } from '../services/firestoreService';
 import {
@@ -38,6 +46,16 @@ import {
   compressImageFileToDataUrl,
   getContractClausesForCountry,
 } from '../utils/contractTerms';
+import {
+  derivePayoutType,
+  doPhoneNumbersMatch,
+  formatStructuredPayoutSummary,
+  isValidBankAccountNumber,
+  isValidGbpProfileUrl,
+  isValidIfscCode,
+  isValidPayPalPaymentLink,
+  normalizeIfscCode,
+} from '../utils/payoutAndGbp';
 import {
   formatDueTimestamp,
   VIDEO_COMPLETION_WINDOW_MS,
@@ -88,7 +106,7 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
   const profileCountry = userProfile?.country?.trim() || '';
   const profileIsIndia = !profileCountry || profileCountry.toLowerCase() === 'india';
 
-  // Step 1: Basic Details & Profile Photo (pre-filled from first-login profile when available)
+  // Step 1: Basic Details, Payout, Mandatory GBP & Profile Photo (pre-filled from first-login profile when available)
   const [fullName, setFullName] = useState(
     userProfile?.legalName || user.displayName || '',
   );
@@ -96,17 +114,30 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
   const [nationalIdNumber, setNationalIdNumber] = useState(
     userProfile?.nationalIdNumber || '',
   );
+  const [referenceEmail, setReferenceEmail] = useState(
+    userProfile?.referenceEmail || '',
+  );
   const [countryType, setCountryType] = useState<ContractCountryType>(
     profileIsIndia ? 'india' : 'international',
   );
   const [countryName, setCountryName] = useState(profileIsIndia ? 'India' : profileCountry);
   const [address, setAddress] = useState(userProfile?.address || '');
-  const [paymentMethod, setPaymentMethod] = useState(
-    userProfile?.preferredPaymentMethod || 'PayPal',
+  const [bankAccountNumber, setBankAccountNumber] = useState(
+    userProfile?.bankAccountNumber || '',
+  );
+  const [bankIfscCode, setBankIfscCode] = useState(userProfile?.bankIfscCode || '');
+  const [paypalPaymentLink, setPaypalPaymentLink] = useState(
+    userProfile?.paypalPaymentLink || '',
   );
   const [gbpBusinessName, setGbpBusinessName] = useState('');
+  const [gbpProfileUrl, setGbpProfileUrl] = useState('');
+  const [gbpRegisteredPhone, setGbpRegisteredPhone] = useState(userProfile?.phone || '');
   const [profilePhotoDataUrl, setProfilePhotoDataUrl] = useState('');
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [nationalIdDocumentDataUrl, setNationalIdDocumentDataUrl] = useState(
+    userProfile?.nationalIdDocumentDataUrl || '',
+  );
+  const [uploadingIdDoc, setUploadingIdDoc] = useState(false);
 
   // Step 2: Terms & Conditions Questionnaire
   const [acceptedClauses, setAcceptedClauses] = useState<string[]>([]);
@@ -137,6 +168,16 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     } else if (userProfile?.nationalIdNumber) {
       setNationalIdNumber(userProfile.nationalIdNumber);
     }
+    if (contract.nationalIdDocumentDataUrl) {
+      setNationalIdDocumentDataUrl(contract.nationalIdDocumentDataUrl);
+    } else if (userProfile?.nationalIdDocumentDataUrl) {
+      setNationalIdDocumentDataUrl(userProfile.nationalIdDocumentDataUrl);
+    }
+    if (contract.referenceEmail) {
+      setReferenceEmail(contract.referenceEmail);
+    } else if (userProfile?.referenceEmail) {
+      setReferenceEmail(userProfile.referenceEmail);
+    }
     if (contract.countryName && contract.status !== 'invited') {
       setCountryType(contract.countryType);
       setCountryName(
@@ -157,16 +198,38 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     } else if (userProfile?.address) {
       setAddress(userProfile.address);
     }
-    if (contract.paymentMethod) {
-      setPaymentMethod(contract.paymentMethod);
-    } else if (userProfile?.preferredPaymentMethod) {
-      setPaymentMethod(userProfile.preferredPaymentMethod);
+    if (contract.bankAccountNumber) {
+      setBankAccountNumber(contract.bankAccountNumber);
+    } else if (userProfile?.bankAccountNumber) {
+      setBankAccountNumber(userProfile.bankAccountNumber);
+    }
+    if (contract.bankIfscCode) {
+      setBankIfscCode(contract.bankIfscCode);
+    } else if (userProfile?.bankIfscCode) {
+      setBankIfscCode(userProfile.bankIfscCode);
+    }
+    if (contract.paypalPaymentLink) {
+      setPaypalPaymentLink(contract.paypalPaymentLink);
+    } else if (userProfile?.paypalPaymentLink) {
+      setPaypalPaymentLink(userProfile.paypalPaymentLink);
     }
     if (contract.gbpBusinessName) setGbpBusinessName(contract.gbpBusinessName);
+    if (contract.gbpProfileUrl) setGbpProfileUrl(contract.gbpProfileUrl);
+    if (contract.gbpRegisteredPhone) {
+      setGbpRegisteredPhone(contract.gbpRegisteredPhone);
+    } else if (userProfile?.phone) {
+      setGbpRegisteredPhone(userProfile.phone);
+    }
     if (contract.profilePhotoDataUrl) setProfilePhotoDataUrl(contract.profilePhotoDataUrl);
     if (contract.acceptedClauses.length > 0) setAcceptedClauses(contract.acceptedClauses);
     if (contract.signatureDataUrl) setSignatureDataUrl(contract.signatureDataUrl);
   }, [contract, userProfile]);
+
+  const registeredStartingPhone = (userProfile?.phone || phone).trim();
+  const gbpPhoneMatchesStarting =
+    gbpRegisteredPhone.trim().length >= 6 &&
+    registeredStartingPhone.length >= 6 &&
+    doPhoneNumbersMatch(gbpRegisteredPhone, registeredStartingPhone);
 
   const activeClauses = useMemo(
     () => getContractClausesForCountry(countryType),
@@ -219,6 +282,28 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     }
   };
 
+  const handleNationalIdDocChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg(null);
+    setUploadingIdDoc(true);
+    try {
+      const compressed = await compressImageFileToDataUrl(file, {
+        maxWidth: 1000,
+        maxHeight: 800,
+        quality: 0.78,
+        fillWhiteBg: true,
+      });
+      setNationalIdDocumentDataUrl(compressed);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to process National ID proof image.',
+      );
+    } finally {
+      setUploadingIdDoc(false);
+    }
+  };
+
   const handleSignatureImageChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -252,13 +337,44 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
     if (nationalIdNumber.trim().length < 4) {
       return 'Please enter your National ID Number (as per government ID proof).';
     }
+    const trimmedRef = referenceEmail.trim().toLowerCase();
+    if (trimmedRef && !BLUEPRINT_LIMITS.EMAIL_PATTERN.test(trimmedRef)) {
+      return 'Please enter a valid Reference Email ID, or leave it blank.';
+    }
     const resolvedCountry = countryType === 'india' ? 'India' : countryName.trim();
     if (resolvedCountry.length < 2) return 'Please enter your country of residence.';
     if (address.trim().length < 8) {
       return 'Please enter your complete address as per your National ID proof.';
     }
-    if (paymentMethod.trim().length < 2) {
-      return 'Please specify your mutually agreed payment method (PayPal is preferred).';
+
+    // Mandatory country-conditional payout validation
+    if (countryType === 'india') {
+      if (!isValidBankAccountNumber(bankAccountNumber)) {
+        return 'Bank Account Number (6–34 alphanumeric/digit characters) is mandatory for Indian contractors before signing.';
+      }
+      if (!isValidIfscCode(bankIfscCode)) {
+        return 'A valid 11-character Indian IFSC Code (e.g., HDFC0001234) is mandatory before signing.';
+      }
+    } else if (!isValidPayPalPaymentLink(paypalPaymentLink)) {
+      return 'A valid HTTPS PayPal payment link (e.g., https://paypal.me/yourname) is mandatory for international contractors before signing.';
+    }
+
+    // Mandatory Google Business Profile validation
+    if (gbpBusinessName.trim().length < 3) {
+      return 'Please enter your Google Business Profile Business Name (mandatory).';
+    }
+    if (!isValidGbpProfileUrl(gbpProfileUrl)) {
+      return 'Please enter a valid HTTPS Google Business Profile URL/link (mandatory).';
+    }
+    if (gbpRegisteredPhone.trim().length < 6) {
+      return 'Please enter the Registered Mobile Number listed on your Google Business Profile.';
+    }
+    if (!doPhoneNumbersMatch(gbpRegisteredPhone, registeredStartingPhone)) {
+      return `Your Google Business Profile Registered Mobile Number must match the mobile number you provided at first login (${registeredStartingPhone || phone}).`;
+    }
+
+    if (nationalIdDocumentDataUrl.length < 30) {
+      return 'Please upload a clear photo or scan of your National ID proof (mandatory before signing).';
     }
     if (!profilePhotoDataUrl) {
       return 'Please upload a clear profile photograph before proceeding.';
@@ -315,6 +431,22 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
       const validActiveIds = activeClauses.map((c) => c.id);
       const resolvedCountryName = countryType === 'india' ? 'India' : countryName.trim();
       const resolvedRefNo = contract?.contractRefNo || 'Pending Reference';
+      const cleanedAcct = countryType === 'india' ? bankAccountNumber.trim().replace(/\s+/g, '') : '';
+      const cleanedIfsc = countryType === 'india' ? normalizeIfscCode(bankIfscCode) : '';
+      const cleanedPaypal = countryType === 'international' ? paypalPaymentLink.trim() : '';
+      const cleanedRefEmail = referenceEmail.trim().toLowerCase();
+      const computedPaymentSummary = formatStructuredPayoutSummary({
+        countryType,
+        bankAccountNumber: cleanedAcct,
+        bankIfscCode: cleanedIfsc,
+        paypalPaymentLink: cleanedPaypal,
+      });
+      const payoutType = derivePayoutType({
+        countryType,
+        bankAccountNumber: cleanedAcct,
+        bankIfscCode: cleanedIfsc,
+        paypalPaymentLink: cleanedPaypal,
+      });
 
       await submitSalesContract(user, {
         fullName: fullName.trim(),
@@ -323,8 +455,15 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
         countryName: resolvedCountryName,
         address: address.trim(),
         nationalIdNumber: nationalIdNumber.trim(),
-        paymentMethod: paymentMethod.trim(),
+        nationalIdDocumentDataUrl,
+        referenceEmail: cleanedRefEmail,
+        bankAccountNumber: cleanedAcct,
+        bankIfscCode: cleanedIfsc,
+        paypalPaymentLink: cleanedPaypal,
+        paymentMethod: computedPaymentSummary,
         gbpBusinessName: gbpBusinessName.trim(),
+        gbpProfileUrl: gbpProfileUrl.trim(),
+        gbpRegisteredPhone: gbpRegisteredPhone.trim(),
         profilePhotoDataUrl,
         acceptedClauses: validActiveIds,
         signatureDataUrl,
@@ -343,7 +482,11 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
         countryName: resolvedCountryName,
         phone: phone.trim(),
         nationalIdNumber: nationalIdNumber.trim(),
-        preferredPaymentMethod: paymentMethod.trim(),
+        referenceEmail: cleanedRefEmail || undefined,
+        preferredPaymentMethod: computedPaymentSummary,
+        gbpBusinessName: gbpBusinessName.trim(),
+        gbpProfileUrl: gbpProfileUrl.trim(),
+        gbpRegisteredPhone: gbpRegisteredPhone.trim(),
       });
       void pushCrmPortalSyncEvent({
         eventType: 'sales_contract_updated',
@@ -353,7 +496,16 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
         country: resolvedCountryName,
         address: address.trim(),
         nationalIdNumber: nationalIdNumber.trim(),
-        preferredPaymentMethod: paymentMethod.trim(),
+        nationalIdDocumentUploaded: true,
+        referenceEmail: cleanedRefEmail,
+        payoutType,
+        bankAccountNumber: cleanedAcct,
+        bankIfscCode: cleanedIfsc,
+        paypalPaymentLink: cleanedPaypal,
+        preferredPaymentMethod: computedPaymentSummary,
+        gbpBusinessName: gbpBusinessName.trim(),
+        gbpProfileUrl: gbpProfileUrl.trim(),
+        gbpRegisteredPhone: gbpRegisteredPhone.trim(),
         contractStatus: 'submitted',
         contractRefNo: contract?.contractRefNo ?? '',
       });
@@ -533,20 +685,65 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
                   {contract.countryType === 'india' ? 'India Domestic' : 'International'})
                 </p>
               </div>
+              {contract.referenceEmail && (
+                <div>
+                  <p className="text-slate-500">Reference Email ID</p>
+                  <p className="font-medium text-slate-900 mt-0.5 font-mono">
+                    {contract.referenceEmail}
+                  </p>
+                </div>
+              )}
               <div className="sm:col-span-2">
                 <p className="text-slate-500">Complete Address (As Per National ID Proof)</p>
                 <p className="font-medium text-slate-900 mt-0.5">{contract.address}</p>
               </div>
-              <div>
-                <p className="text-slate-500">Mutually Agreed Payment Method</p>
-                <p className="font-medium text-slate-900 mt-0.5">{contract.paymentMethod}</p>
+              <div className="sm:col-span-2">
+                <p className="text-slate-500">Verified Payout Details</p>
+                {contract.countryType === 'india' && contract.bankAccountNumber ? (
+                  <p className="font-mono text-slate-900 mt-0.5">
+                    Bank A/C: <strong>{contract.bankAccountNumber}</strong> · IFSC:{' '}
+                    <strong>{contract.bankIfscCode}</strong>
+                  </p>
+                ) : contract.paypalPaymentLink ? (
+                  <a
+                    href={contract.paypalPaymentLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-[#1F6E82] underline mt-0.5 break-all"
+                  >
+                    <span>{contract.paypalPaymentLink}</span>
+                    <ExternalLink className="w-3 h-3 shrink-0" />
+                  </a>
+                ) : (
+                  <p className="font-medium text-slate-900 mt-0.5">{contract.paymentMethod}</p>
+                )}
               </div>
               <div>
                 <p className="text-slate-500">Google Business Profile Title</p>
                 <p className="font-medium text-slate-900 mt-0.5">
-                  {contract.gbpBusinessName || 'In partnership with RAC Forge Pvt. Ltd.'}
+                  {contract.gbpBusinessName || '—'}
                 </p>
               </div>
+              <div>
+                <p className="text-slate-500">GBP Registered Mobile Number</p>
+                <p className="font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
+                  {contract.gbpRegisteredPhone || contract.phone || '—'}
+                </p>
+              </div>
+              {contract.gbpProfileUrl && (
+                <div className="sm:col-span-2">
+                  <p className="text-slate-500">Google Business Profile Link</p>
+                  <a
+                    href={contract.gbpProfileUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-[#1F6E82] underline mt-0.5 break-all"
+                  >
+                    <span>{contract.gbpProfileUrl}</span>
+                    <ExternalLink className="w-3 h-3 shrink-0" />
+                  </a>
+                </div>
+              )}
             </div>
 
             {contract.profilePhotoDataUrl && (
@@ -906,11 +1103,21 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
                       className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white font-mono"
                     />
                   </div>
-                  <div className="flex items-end">
-                    <p className="text-[11px] text-slate-500 leading-relaxed pb-1">
-                      Pre-filled from your first-login legal profile. Ensure this matches your
-                      official government photo ID and residential address below.
-                    </p>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      Reference Email ID <span className="text-slate-400 font-normal">(Optional)</span>
+                    </label>
+                    <div className="relative">
+                      <Users className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="email"
+                        maxLength={BLUEPRINT_LIMITS.EMAIL_MAX}
+                        value={referenceEmail}
+                        onChange={(e) => setReferenceEmail(e.target.value)}
+                        placeholder="Referrer email (optional)"
+                        className="w-full pl-9 pr-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -932,80 +1139,276 @@ export const SalesContractForm: React.FC<SalesContractFormProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Mutually Agreed &amp; Preferred Payment Method *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      maxLength={BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX}
-                      value={paymentMethod}
-                      onChange={(e) => setPaymentMethod(e.target.value)}
-                      placeholder="PayPal (preferred — e.g., PayPal: yourname@gmail.com)"
-                      className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
-                    />
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      PayPal is the preferred payout method. You may add your PayPal ID/email here.
-                    </p>
+                {/* Mandatory Country-Conditional Payout Section */}
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Wallet className="w-4 h-4 text-[#1F6E82]" />
+                      <h3 className="text-xs font-semibold text-slate-900">
+                        {countryType === 'india'
+                          ? 'Mandatory Payout Details — India Bank Account *'
+                          : 'Mandatory Payout Details — International PayPal Link *'}
+                      </h3>
+                    </div>
+                    <span className="text-[11px] font-semibold text-rose-700">
+                      Required before signing
+                    </span>
+                  </div>
+
+                  {countryType === 'india' ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Bank Account Number *
+                        </label>
+                        <div className="relative">
+                          <Building2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            required
+                            maxLength={BLUEPRINT_LIMITS.BANK_ACCOUNT_MAX}
+                            value={bankAccountNumber}
+                            onChange={(e) => setBankAccountNumber(e.target.value)}
+                            placeholder="e.g., 12345678901234"
+                            className="w-full pl-9 pr-3 py-2 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          IFSC Code *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          maxLength={BLUEPRINT_LIMITS.BANK_IFSC_MAX}
+                          value={bankIfscCode}
+                          onChange={(e) => setBankIfscCode(e.target.value.toUpperCase())}
+                          placeholder="e.g., HDFC0001234"
+                          className="w-full px-3 py-2 text-sm font-mono uppercase bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        PayPal Payment Link *
+                      </label>
+                      <div className="relative">
+                        <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="url"
+                          required
+                          maxLength={BLUEPRINT_LIMITS.PAYPAL_LINK_MAX}
+                          value={paypalPaymentLink}
+                          onChange={(e) => setPaypalPaymentLink(e.target.value)}
+                          placeholder="https://paypal.me/yourname"
+                          className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82]"
+                        />
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Enter your full HTTPS PayPal payment link (e.g., https://paypal.me/yourhandle).
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Mandatory Google Business Profile Section + Required Preliminary Certificate Video Notice */}
+                <div className="p-4 rounded-xl bg-white border-2 border-[#1F6E82]/30 space-y-3.5">
+                  <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 flex items-start gap-2.5">
+                    <Video className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
+                    <div className="text-xs text-amber-950 leading-relaxed">
+                      <p className="font-bold text-amber-900">
+                        Need help creating your Google Business Profile?
+                      </p>
+                      <p className="mt-0.5">
+                        <strong>
+                          Check the email sent with your Preliminary Certificate for the video link
+                          on how to make a Google Business Profile.
+                        </strong>
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold text-[#0D2C45]">
+                      Mandatory Google Business Profile (GBP) Details *
+                    </h3>
+                    <span className="text-[11px] font-semibold text-rose-700">
+                      All 3 fields required
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Google Business Profile Business Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={BLUEPRINT_LIMITS.CONTRACT_GBP_MAX}
+                        value={gbpBusinessName}
+                        onChange={(e) => setGbpBusinessName(e.target.value)}
+                        placeholder='e.g., "[Your Name] — in partnership with RAC Forge Pvt. Ltd."'
+                        className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Registered Mobile Number on GBP Contact *
+                      </label>
+                      <div className="relative">
+                        <Phone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="tel"
+                          required
+                          maxLength={BLUEPRINT_LIMITS.CONTRACT_PHONE_MAX}
+                          value={gbpRegisteredPhone}
+                          onChange={(e) => setGbpRegisteredPhone(e.target.value)}
+                          placeholder={registeredStartingPhone || '+91 98765 43210'}
+                          className={`w-full pl-9 pr-3 py-2 text-sm font-mono tabular-nums rounded-lg border focus:outline-none focus:ring-2 ${
+                            gbpRegisteredPhone.trim().length > 0
+                              ? gbpPhoneMatchesStarting
+                                ? 'bg-emerald-50/50 border-emerald-300 focus:ring-emerald-600'
+                                : 'bg-rose-50/50 border-rose-300 focus:ring-rose-600'
+                              : 'bg-slate-50 border-slate-200 focus:ring-[#1F6E82] focus:bg-white'
+                          }`}
+                        />
+                      </div>
+                      {gbpRegisteredPhone.trim().length > 0 ? (
+                        gbpPhoneMatchesStarting ? (
+                          <p className="text-[11px] text-emerald-700 font-medium mt-1 flex items-center gap-1">
+                            <CheckCircle2 className="w-3 h-3 shrink-0" />
+                            <span>Matches the mobile number provided at first login.</span>
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-rose-700 font-medium mt-1">
+                            Must match your first-login mobile number ({registeredStartingPhone || 'not set'}).
+                          </p>
+                        )
+                      ) : (
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Must match the mobile number you entered at first login (
+                          <span className="font-mono">{registeredStartingPhone || 'enter phone above'}</span>
+                          ).
+                        </p>
+                      )}
+                    </div>
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                      Google Business Profile Name (Optional)
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Google Business Profile Link / URL *
                     </label>
-                    <input
-                      type="text"
-                      maxLength={BLUEPRINT_LIMITS.CONTRACT_GBP_MAX}
-                      value={gbpBusinessName}
-                      onChange={(e) => setGbpBusinessName(e.target.value)}
-                      placeholder='e.g., "[Your Name/Office] — in partnership with RAC Forge Pvt. Ltd."'
-                      className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
-                    />
+                    <div className="relative">
+                      <Link2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="url"
+                        required
+                        maxLength={BLUEPRINT_LIMITS.GBP_URL_MAX}
+                        value={gbpProfileUrl}
+                        onChange={(e) => setGbpProfileUrl(e.target.value)}
+                        placeholder="https://share.google/... or https://maps.app.goo.gl/..."
+                        className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1F6E82] focus:bg-white"
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-1 flex items-center gap-1">
+                      <Mail className="w-3 h-3 text-[#1F6E82] shrink-0" />
+                      <span>
+                        Paste the public HTTPS link to your Google Business Profile listing.
+                      </span>
+                    </p>
                   </div>
                 </div>
               </div>
 
-              {/* Profile Photo Upload Card */}
-              <div className="lg:col-span-4 bg-slate-50 border border-slate-200 rounded-xl p-5 flex flex-col items-center justify-between text-center space-y-4">
-                <div className="w-full">
-                  <h3 className="text-xs font-semibold text-slate-900">Profile Photograph *</h3>
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Upload a clear headshot photo. It will appear on your signed contract PDF.
-                  </p>
+              {/* Right Column: Profile Photo + Mandatory National ID Proof Uploads */}
+              <div className="lg:col-span-4 space-y-4">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 flex flex-col items-center justify-between text-center space-y-3.5">
+                  <div className="w-full">
+                    <h3 className="text-xs font-semibold text-slate-900">Profile Photograph *</h3>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Upload a clear headshot photo. It will appear on your signed contract PDF.
+                    </p>
+                  </div>
+
+                  {profilePhotoDataUrl ? (
+                    <img
+                      src={profilePhotoDataUrl}
+                      alt="Profile preview"
+                      referrerPolicy="no-referrer"
+                      className="w-32 h-32 object-cover rounded-xl border border-slate-200 bg-white"
+                    />
+                  ) : (
+                    <div className="w-32 h-32 rounded-xl border border-dashed border-slate-300 bg-white flex flex-col items-center justify-center text-slate-400">
+                      <ImagePlus className="w-7 h-7 mb-1.5" />
+                      <span className="text-[11px]">No photo yet</span>
+                    </div>
+                  )}
+
+                  <label className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {uploadingPhoto
+                        ? 'Processing Photo...'
+                        : profilePhotoDataUrl
+                          ? 'Replace Profile Photo'
+                          : 'Upload Profile Photo *'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => void handleProfilePhotoChange(e)}
+                      className="hidden"
+                    />
+                  </label>
                 </div>
 
-                {profilePhotoDataUrl ? (
-                  <img
-                    src={profilePhotoDataUrl}
-                    alt="Profile preview"
-                    referrerPolicy="no-referrer"
-                    className="w-36 h-36 object-cover rounded-xl border border-slate-200 bg-white"
-                  />
-                ) : (
-                  <div className="w-36 h-36 rounded-xl border border-dashed border-slate-300 bg-white flex flex-col items-center justify-center text-slate-400">
-                    <ImagePlus className="w-7 h-7 mb-1.5" />
-                    <span className="text-[11px]">No photo yet</span>
+                {/* Mandatory National ID Proof Document Upload Card */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 flex flex-col items-center justify-between text-center space-y-3.5">
+                  <div className="w-full">
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      National ID Proof Copy *
+                    </h3>
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Upload a clear photo or scan of your Aadhaar, PAN, Passport, or Gov ID card
+                      matching the ID number entered.
+                    </p>
                   </div>
-                )}
 
-                <label className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>
-                    {uploadingPhoto
-                      ? 'Processing Photo...'
-                      : profilePhotoDataUrl
-                        ? 'Replace Profile Photo'
-                        : 'Upload Profile Photo'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    onChange={(e) => void handleProfilePhotoChange(e)}
-                    className="hidden"
-                  />
-                </label>
+                  {nationalIdDocumentDataUrl ? (
+                    <img
+                      src={nationalIdDocumentDataUrl}
+                      alt="National ID Proof preview"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-32 object-cover rounded-xl border border-slate-200 bg-white"
+                    />
+                  ) : (
+                    <div className="w-full h-32 rounded-xl border border-dashed border-slate-300 bg-white flex flex-col items-center justify-center text-slate-400">
+                      <ImagePlus className="w-7 h-7 mb-1.5" />
+                      <span className="text-[11px]">No ID proof uploaded yet</span>
+                    </div>
+                  )}
+
+                  <label className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {uploadingIdDoc
+                        ? 'Processing ID Proof...'
+                        : nationalIdDocumentDataUrl
+                          ? 'Replace ID Proof Copy'
+                          : 'Upload National ID Proof *'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => void handleNationalIdDocChange(e)}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
               </div>
             </div>
 

@@ -56,7 +56,11 @@
         },
         "customAccess": {
           "type": "boolean",
-          "description": "Whether the user can access Custom Audience training videos."
+          "description": "Whether the user can access legacy Custom Audience training videos."
+        },
+        "customAudienceIds": {
+          "type": "array",
+          "description": "Bounded list of named Custom Audience IDs assigned to this email (max 30)."
         },
         "updatedBy": {
           "type": "string",
@@ -145,6 +149,12 @@
           "minLength": 0,
           "maxLength": 80
         },
+        "nationalIdDocumentDataUrl": {
+          "type": "string",
+          "description": "Compressed JPEG/PNG/WebP data URL of the uploaded government National ID proof image (mandatory).",
+          "minLength": 0,
+          "maxLength": 200000
+        },
         "contactEmail": {
           "type": "string",
           "format": "email",
@@ -153,9 +163,33 @@
           "maxLength": 254,
           "pattern": "^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$"
         },
+        "referenceEmail": {
+          "type": "string",
+          "description": "Optional referral/reference email ID captured during first-login onboarding.",
+          "minLength": 0,
+          "maxLength": 254
+        },
+        "bankAccountNumber": {
+          "type": "string",
+          "description": "Optional India bank account number captured at onboarding (mandatory at contract signing for India).",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "bankIfscCode": {
+          "type": "string",
+          "description": "Optional India bank IFSC code captured at onboarding (mandatory at contract signing for India).",
+          "minLength": 0,
+          "maxLength": 16
+        },
+        "paypalPaymentLink": {
+          "type": "string",
+          "description": "Optional international PayPal payment link captured at onboarding (mandatory at contract signing outside India).",
+          "minLength": 0,
+          "maxLength": 300
+        },
         "preferredPaymentMethod": {
           "type": "string",
-          "description": "Optional preferred payout method or PayPal ID collected at first login for contractor agreement preparation.",
+          "description": "Optional formatted payout summary (skippable until contract signing).",
           "minLength": 0,
           "maxLength": 200
         },
@@ -226,6 +260,14 @@
         "audiences": {
           "type": "array",
           "description": "Optional multi-window audience list containing any combination of operations, sales, and custom (max 3)."
+        },
+        "customAudienceIds": {
+          "type": "array",
+          "description": "Optional list of named Custom Audience IDs this video is assigned to (max 30)."
+        },
+        "customAudienceOrders": {
+          "type": "object",
+          "description": "Optional map of customAudienceId -> integer order number (0-10000)."
         },
         "trackOrders": {
           "type": "object",
@@ -359,6 +401,26 @@
           "type": "number",
           "description": "Cumulative active watch seconds logged."
         },
+        "watchedPercent": {
+          "type": "number",
+          "description": "Persisted verified watch percentage (0-100) saved across sessions."
+        },
+        "maxWatchedSeconds": {
+          "type": "number",
+          "description": "Highest verified continuous playback watermark in seconds."
+        },
+        "lastPlaybackSeconds": {
+          "type": "number",
+          "description": "Last saved playback resume position in seconds."
+        },
+        "videoDurationSeconds": {
+          "type": "number",
+          "description": "Known total video duration in seconds."
+        },
+        "videoFullyWatched": {
+          "type": "boolean",
+          "description": "Whether the learner has verified 100% continuous watch completion for this video."
+        },
         "attempts": {
           "type": "number",
           "description": "Number of questionnaire submissions."
@@ -379,6 +441,18 @@
           "type": "string",
           "format": "date-time",
           "description": "Optional server timestamp when the learner first passed this module."
+        },
+        "completedTrack": {
+          "type": "string",
+          "description": "Track window in which the learner most recently completed this module.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "completedAudienceId": {
+          "type": "string",
+          "description": "Optional named Custom Audience ID in which the learner most recently completed this module.",
+          "minLength": 0,
+          "maxLength": 128
         },
         "lastAccessedAt": {
           "type": "string",
@@ -706,17 +780,59 @@
           "minLength": 0,
           "maxLength": 80
         },
+        "nationalIdDocumentDataUrl": {
+          "type": "string",
+          "description": "Compressed JPEG/PNG/WebP data URL of the mandatory uploaded National ID proof image.",
+          "minLength": 0,
+          "maxLength": 200000
+        },
+        "referenceEmail": {
+          "type": "string",
+          "description": "Optional reference/referral email carried from first-login profile.",
+          "minLength": 0,
+          "maxLength": 254
+        },
+        "bankAccountNumber": {
+          "type": "string",
+          "description": "India domestic bank account number (mandatory for India contractors).",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "bankIfscCode": {
+          "type": "string",
+          "description": "India domestic bank IFSC code (mandatory for India contractors).",
+          "minLength": 0,
+          "maxLength": 16
+        },
+        "paypalPaymentLink": {
+          "type": "string",
+          "description": "International PayPal payment link URL (mandatory for non-India contractors).",
+          "minLength": 0,
+          "maxLength": 300
+        },
         "paymentMethod": {
           "type": "string",
-          "description": "Mutually agreed payment method for once/twice monthly payouts.",
+          "description": "Mutually agreed payment method summary for payouts.",
           "minLength": 0,
           "maxLength": 200
         },
         "gbpBusinessName": {
           "type": "string",
-          "description": "Planned or existing Google Business Profile listing title.",
+          "description": "Mandatory Google Business Profile listing title.",
           "minLength": 0,
           "maxLength": 160
+        },
+        "gbpProfileUrl": {
+          "type": "string",
+          "description": "Mandatory HTTPS URL of the contractor's Google Business Profile.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "gbpRegisteredPhone": {
+          "type": "string",
+          "description": "Mandatory registered mobile number listed on the Google Business Profile (must match onboarding phone).",
+          "minLength": 0,
+          "maxLength": 40
         },
         "profilePhotoDataUrl": {
           "type": "string",
@@ -846,7 +962,10 @@
             "admins",
             "progress",
             "accessRequests",
-            "salesContracts"
+            "salesContracts",
+            "customAudiences",
+            "audiencePayments",
+            "portalSettings"
           ],
           "description": "Primary Firestore collection affected by the state change."
         },
@@ -1010,6 +1129,199 @@
         "cameraStatus",
         "createdAt"
       ]
+    },
+    "CustomAudience": {
+      "title": "CustomAudience",
+      "description": "Admin-defined named custom audience cohort with a custom certificate title and optional Razorpay payment gate.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name of the custom audience cohort.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "certificateTitle": {
+          "type": "string",
+          "description": "Custom certificate role/program title awarded to members of this audience.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional short description of this custom audience.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "paymentMode": {
+          "type": "string",
+          "enum": ["free", "before_course", "before_certificate"],
+          "description": "Optional Razorpay paywall mode: free, pay before starting course, or pay before downloading certificate."
+        },
+        "paymentAmount": {
+          "type": "number",
+          "description": "Fee amount in major currency units when paymentMode is not free."
+        },
+        "paymentCurrency": {
+          "type": "string",
+          "enum": ["INR", "USD"],
+          "description": "Currency used for Razorpay checkout."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "UID of the admin who created this custom audience.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "name",
+        "certificateTitle",
+        "description",
+        "paymentMode",
+        "paymentAmount",
+        "paymentCurrency",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AudiencePayment": {
+      "title": "AudiencePayment",
+      "description": "Verified Razorpay payment or admin fee-waiver record unlocking a paid custom audience course or certificate download.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Learner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Learner lowercase email address.",
+          "minLength": 5,
+          "maxLength": 254
+        },
+        "audienceId": {
+          "type": "string",
+          "description": "Referenced CustomAudience document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "paymentMode": {
+          "type": "string",
+          "enum": ["free", "before_course", "before_certificate"],
+          "description": "Paywall mode satisfied by this payment."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Paid amount in major currency units."
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["INR", "USD"],
+          "description": "Payment currency."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["paid", "waived"],
+          "description": "Payment verification status."
+        },
+        "razorpayOrderId": {
+          "type": "string",
+          "description": "Razorpay Order ID (empty when waived by admin).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "razorpayPaymentId": {
+          "type": "string",
+          "description": "Razorpay Payment ID (empty when waived by admin).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "verificationSignature": {
+          "type": "string",
+          "description": "Server-verified HMAC signature hex.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "paidAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when payment was verified or waived."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID of learner or admin who recorded this entitlement.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "userEmail",
+        "audienceId",
+        "paymentMode",
+        "amount",
+        "currency",
+        "status",
+        "razorpayOrderId",
+        "razorpayPaymentId",
+        "verificationSignature",
+        "paidAt",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PortalSettings": {
+      "title": "PortalSettings",
+      "description": "Global non-PII training portal settings such as the Google Business Profile setup video link shared in Preliminary Certificate emails.",
+      "type": "object",
+      "properties": {
+        "gbpGuideVideoUrl": {
+          "type": "string",
+          "description": "HTTPS link to the step-by-step video tutorial on creating a Google Business Profile.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "UID of the admin who last updated portal settings.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["gbpGuideVideoUrl", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -1019,7 +1331,7 @@
     },
     "/teamAccess/{emailId}": {
       "schema": { "$ref": "#/entities/TeamAccess" },
-      "description": "Operations and Sales email allowlist records keyed by lowercase email address."
+      "description": "Operations, Sales, and Custom Audience email allowlist records keyed by lowercase email address."
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
@@ -1027,11 +1339,11 @@
     },
     "/videos/{videoId}": {
       "schema": { "$ref": "#/entities/TrainingVideo" },
-      "description": "Training video modules with Google Drive embed info, team segment, order, and questionnaire items."
+      "description": "Training video modules with Google Drive embed info, team segment, custom audiences, order, and questionnaire items."
     },
     "/progress/{progressId}": {
       "schema": { "$ref": "#/entities/UserVideoProgress" },
-      "description": "Learner progress and quiz pass state per video, keyed by {uid}_{videoId}."
+      "description": "Learner progress, persisted watch percentage, and quiz pass state per video, keyed by {uid}_{videoId}."
     },
     "/engagementEvents/{eventId}": {
       "schema": { "$ref": "#/entities/EngagementEvent" },
@@ -1060,6 +1372,18 @@
     "/proctoringLogs/{logId}": {
       "schema": { "$ref": "#/entities/ProctoringLog" },
       "description": "Immutable assessment camera proctoring and anti-cheat violation audit trail."
+    },
+    "/customAudiences/{audienceId}": {
+      "schema": { "$ref": "#/entities/CustomAudience" },
+      "description": "Unlimited admin-defined named custom audiences with custom certificate titles and optional Razorpay paywalls."
+    },
+    "/audiencePayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/AudiencePayment" },
+      "description": "Verified Razorpay payment or admin waiver entitlements keyed by {uid}_{audienceId}."
+    },
+    "/portalSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PortalSettings" },
+      "description": "Global admin-managed portal settings such as the Google Business Profile setup video URL."
     }
   }
 }

@@ -8,6 +8,7 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  CreditCard,
   Download,
   Eye,
   FileSignature,
@@ -16,8 +17,10 @@ import {
   Lock,
   Maximize2,
   MessageSquareText,
+  Minimize2,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   VideoOff,
@@ -27,16 +30,26 @@ import {
 } from 'lucide-react';
 import {
   autoIssueSalesContractOnCertificatePass,
+  getVideoOrderForCustomAudience,
   getVideoOrderForTrack,
   normalizeEmail,
   recordProctoringLog,
+  recordVerifiedAudiencePayment,
   recordVideoOpen,
   recordWatchHeartbeat,
+  saveVideoWatchProgressCheckpoint,
+  sortTrainingVideosForCustomAudience,
   sortTrainingVideosForTrack,
   submitQuestionnaireAttempt,
+  videoBelongsToCustomAudience,
   videoBelongsToTrack,
   type QuizSubmissionResult,
 } from '../services/firestoreService';
+import {
+  fetchRazorpayStatus,
+  launchRazorpayCheckout,
+  type RazorpayGatewayStatus,
+} from '../services/paymentService';
 import {
   getTeamDisplayLabel,
   pushCrmPortalSyncEvent,
@@ -46,6 +59,9 @@ import {
 } from '../services/mailNotificationService';
 import type {
   AccessRequestRecord,
+  AudiencePaymentRecord,
+  CustomAudienceRecord,
+  PortalSettingsRecord,
   ProctoringCameraStatus,
   ProctoringEventType,
   SalesContractRecord,
@@ -62,7 +78,7 @@ import {
   downloadTrainingCertificatePdf,
   formatCertificateDate,
   openPrintableTrainingCertificatePdf,
-  resolveCertificateRoleKey,
+  resolveCertificateAudienceFromHistory,
 } from '../utils/certificatePdfGenerator';
 import { getDriveAutoplayPreviewUrl, resolvePdfActionUrls } from '../utils/drive';
 import {
@@ -85,13 +101,15 @@ interface TrainingTrackViewProps {
   teamAccessRecord?: TeamAccessRecord | null;
   accessRequestRecord?: AccessRequestRecord | null;
   userProfile?: UserProfileRecord | null;
+  activeCustomAudience?: CustomAudienceRecord | null;
+  customAudiences?: CustomAudienceRecord[];
+  audiencePayment?: AudiencePaymentRecord | null;
+  portalSettings?: PortalSettingsRecord;
   onOpenSalesContract?: () => void;
 }
 
 type VideoViewStage = 'watch' | 'quiz';
-type StreamMode = 'loading' | 'native' | 'drive_embed';
-
-const DRIVE_EMBED_MIN_WATCH_SECONDS = 60;
+type StreamMode = 'loading' | 'native' | 'unavailable';
 
 const formatMediaClock = (seconds: number): string => {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -105,8 +123,9 @@ const formatMediaClock = (seconds: number): string => {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 };
 
+// Versioned key (v2) automatically invalidates stale v1 flags written by the old fallback timer
 const getVideoWatchedStorageKey = (uid: string, videoId: string): string =>
-  `racforge_video_watched_${uid}_${videoId}`;
+  `racforge_video_watched_v2_${uid}_${videoId}`;
 
 const readVideoWatchedFlag = (uid: string, videoId: string): boolean => {
   try {
@@ -135,6 +154,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   teamAccessRecord = null,
   accessRequestRecord = null,
   userProfile = null,
+  activeCustomAudience = null,
+  customAudiences = [],
+  audiencePayment = null,
+  portalSettings,
   onOpenSalesContract,
 }) => {
   const userEmail = normalizeEmail(user.email ?? '');
@@ -142,9 +165,20 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     (userProfile?.legalName || user.displayName || userEmail.split('@')[0] || 'Learner').trim();
 
   const trackVideos = useMemo(() => {
+    if (activeCustomAudience) {
+      const filtered = videos.filter((v) =>
+        videoBelongsToCustomAudience(v, activeCustomAudience.id),
+      );
+      return sortTrainingVideosForCustomAudience(filtered, activeCustomAudience.id);
+    }
     const filtered = videos.filter((v) => videoBelongsToTrack(v, track, userEmail, isAdmin));
     return sortTrainingVideosForTrack(filtered, track);
-  }, [videos, track, isAdmin, userEmail]);
+  }, [videos, track, isAdmin, userEmail, activeCustomAudience]);
+
+  const getModuleOrderNumber = (video: TrainingVideo): number =>
+    activeCustomAudience
+      ? getVideoOrderForCustomAudience(video, activeCustomAudience.id)
+      : getVideoOrderForTrack(video, track);
 
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   const [viewStage, setViewStage] = useState<VideoViewStage>('watch');
@@ -152,17 +186,33 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const [directStreamUrl, setDirectStreamUrl] = useState<string | null>(null);
   const [autoplayMuted, setAutoplayMuted] = useState<boolean>(false);
 
-  // Strict non-forwardable playback & full-watch completion gate state
+  // Strict non-forwardable playback & dual-signal full-watch completion gate state
   const [videoDuration, setVideoDuration] = useState<number>(0);
   const [currentPlaybackTime, setCurrentPlaybackTime] = useState<number>(0);
   const [maxWatchedTime, setMaxWatchedTime] = useState<number>(0);
+  const [verifiedWatchedSeconds, setVerifiedWatchedSeconds] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [videoFullyWatched, setVideoFullyWatched] = useState<boolean>(false);
   const [forwardBlockedNotice, setForwardBlockedNotice] = useState<string | null>(null);
-  const [driveEmbedWatchSeconds, setDriveEmbedWatchSeconds] = useState<number>(0);
+  const [resumedNotice, setResumedNotice] = useState<string | null>(null);
+  const [streamUnavailableMessage, setStreamUnavailableMessage] = useState<string | null>(null);
+  const [streamRetryNonce, setStreamRetryNonce] = useState<number>(0);
+  const [theaterFullscreen, setTheaterFullscreen] = useState<boolean>(false);
+  const [isFullscreenActive, setIsFullscreenActive] = useState<boolean>(false);
+  const [adminShowDrivePreview, setAdminShowDrivePreview] = useState<boolean>(false);
+
+  // Optional Razorpay payment state for paid Custom Audiences
+  const [razorpayGatewayStatus, setRazorpayGatewayStatus] = useState<RazorpayGatewayStatus | null>(
+    null,
+  );
+  const [payingAudience, setPayingAudience] = useState<boolean>(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [paymentSuccessNote, setPaymentSuccessNote] = useState<string | null>(null);
+  const [localPaidOverride, setLocalPaidOverride] = useState<boolean>(false);
 
   const [adminUnlockAll, setAdminUnlockAll] = useState<boolean>(false);
+  const [adminTestUnwatched, setAdminTestUnwatched] = useState<boolean>(false);
   // Strictly hide internal admin metadata ("Before Onboarding", "#4") by default — learners never see it
   const [showAdminTags, setShowAdminTags] = useState<boolean>(false);
 
@@ -193,7 +243,14 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const maxWatchedTimeRef = useRef<number>(0);
+  const verifiedWatchedSecondsRef = useRef<number>(0);
   const lastSafeTimeRef = useRef<number>(0);
+  const pendingResumeTimeRef = useRef<number>(0);
+  const hasAppliedResumeRef = useRef<boolean>(false);
+  const lastCheckpointAtRef = useRef<number>(0);
+  const lastCheckpointPctRef = useRef<number>(-1);
+  const pendingCheckpointWatchDeltaRef = useRef<number>(0);
+  const streamAutoRetryRef = useRef<number>(0);
   const forwardNoticeTimerRef = useRef<number | null>(null);
   const proctorVideoRef = useRef<HTMLVideoElement | null>(null);
   const warningTimerRef = useRef<number | null>(null);
@@ -203,6 +260,43 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const cameraUiStateRef = useRef(cameraUiState);
   cameraUiStateRef.current = cameraUiState;
+
+  useEffect(() => {
+    setLocalPaidOverride(false);
+    setPaymentError(null);
+    setPaymentSuccessNote(null);
+    if (activeCustomAudience && activeCustomAudience.paymentMode !== 'free') {
+      let active = true;
+      void fetchRazorpayStatus().then((status) => {
+        if (active) setRazorpayGatewayStatus(status);
+      });
+      return () => {
+        active = false;
+      };
+    }
+    setRazorpayGatewayStatus(null);
+    return undefined;
+  }, [activeCustomAudience?.id, activeCustomAudience?.paymentMode]);
+
+  const isAudiencePaidOrWaived =
+    !activeCustomAudience ||
+    activeCustomAudience.paymentMode === 'free' ||
+    (isAdmin && adminUnlockAll) ||
+    localPaidOverride ||
+    audiencePayment?.status === 'paid' ||
+    audiencePayment?.status === 'waived';
+
+  const requiresPaymentBeforeCourse = Boolean(
+    activeCustomAudience &&
+      activeCustomAudience.paymentMode === 'before_course' &&
+      !isAudiencePaidOrWaived,
+  );
+
+  const requiresPaymentBeforeCertificate = Boolean(
+    activeCustomAudience &&
+      activeCustomAudience.paymentMode === 'before_certificate' &&
+      !isAudiencePaidOrWaived,
+  );
 
   useEffect(() => {
     const interval = window.setInterval(() => setNowMs(Date.now()), 60000);
@@ -401,8 +495,16 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const activeProgress = activeVideo ? progressMap[activeVideo.id] : undefined;
   const activeDeadline = activeVideo ? deadlineMap[activeVideo.id] : undefined;
   const isActivePassed = Boolean(quizResult ? quizResult.passed : activeProgress?.passed);
-  const enforceFullVideoWatch = !isAdmin && !isActivePassed;
+  const isEffectivePassed = adminTestUnwatched ? false : isActivePassed;
+  const enforceFullVideoWatch = !(isAdmin && adminUnlockAll) && !isEffectivePassed;
   const canStartQuestionnaire = !enforceFullVideoWatch || videoFullyWatched;
+  const watchedPercent =
+    videoDuration > 1
+      ? Math.min(
+          100,
+          Math.round((Math.min(maxWatchedTime, verifiedWatchedSeconds) / videoDuration) * 100),
+        )
+      : 0;
   const nextVideo =
     activeVideoIndex >= 0 && activeVideoIndex + 1 < trackVideos.length
       ? trackVideos[activeVideoIndex + 1]
@@ -424,12 +526,141 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     }, 3200);
   };
 
-  const markActiveVideoFullyWatched = (videoId: string) => {
-    setVideoFullyWatched(true);
-    writeVideoWatchedFlag(user.uid, videoId);
+  const activeVideoRef = useRef<TrainingVideo | null>(activeVideo);
+  activeVideoRef.current = activeVideo;
+  const videoDurationRef = useRef<number>(videoDuration);
+  videoDurationRef.current = videoDuration;
+  const videoFullyWatchedRef = useRef<boolean>(videoFullyWatched);
+  videoFullyWatchedRef.current = videoFullyWatched;
+  const adminTestUnwatchedRef = useRef<boolean>(adminTestUnwatched);
+  adminTestUnwatchedRef.current = adminTestUnwatched;
+
+  const flushWatchProgressCheckpoint = (force = false, overrideFullyWatched = false) => {
+    const vid = activeVideoRef.current;
+    if (!vid || adminTestUnwatchedRef.current) return;
+    const el = videoElementRef.current;
+    const dur =
+      el && Number.isFinite(el.duration) && el.duration > 1
+        ? el.duration
+        : videoDurationRef.current;
+    const maxW = maxWatchedTimeRef.current;
+    const verW = verifiedWatchedSecondsRef.current;
+    const isFull = Boolean(overrideFullyWatched || videoFullyWatchedRef.current);
+    const pct = isFull
+      ? 100
+      : dur > 1
+        ? Math.min(100, Math.round((Math.min(maxW, verW) / dur) * 100))
+        : 0;
+
+    if (!isFull && maxW < 2 && pendingCheckpointWatchDeltaRef.current < 2) {
+      return;
+    }
+
+    const now = Date.now();
+    if (!force && now - lastCheckpointAtRef.current < 10000 && pct <= lastCheckpointPctRef.current) {
+      return;
+    }
+
+    const deltaToSave = Math.round(pendingCheckpointWatchDeltaRef.current);
+    pendingCheckpointWatchDeltaRef.current = 0;
+    lastCheckpointAtRef.current = now;
+    lastCheckpointPctRef.current = pct;
+
+    const currentPos = el ? el.currentTime : lastSafeTimeRef.current;
+    void saveVideoWatchProgressCheckpoint(user, vid, {
+      watchedPercent: pct,
+      maxWatchedSeconds: maxW,
+      lastPlaybackSeconds: Math.min(maxW > 0 ? maxW : currentPos, currentPos),
+      videoDurationSeconds: dur,
+      videoFullyWatched: isFull || pct >= 100,
+      watchSecondsDelta: deltaToSave,
+    });
   };
 
-  // Reset sequential stage & playback gate whenever the active video changes
+  const flushWatchCheckpointRef = useRef(flushWatchProgressCheckpoint);
+  flushWatchCheckpointRef.current = flushWatchProgressCheckpoint;
+
+  const markActiveVideoFullyWatched = (videoId: string) => {
+    setVideoFullyWatched(true);
+    videoFullyWatchedRef.current = true;
+    // Keep real completions persisted across refreshes & quiz retakes (skip during admin simulation)
+    if (!adminTestUnwatched) {
+      writeVideoWatchedFlag(user.uid, videoId);
+      flushWatchProgressCheckpoint(true, true);
+    }
+  };
+
+  const handleToggleAdminTestUnwatched = () => {
+    setAdminTestUnwatched((prev) => {
+      const next = !prev;
+      if (next) {
+        setAdminUnlockAll(false);
+        setAdminShowDrivePreview(false);
+        setViewStage('watch');
+        setVideoFullyWatched(false);
+        setCurrentPlaybackTime(0);
+        setMaxWatchedTime(0);
+        setVerifiedWatchedSeconds(0);
+        setForwardBlockedNotice(null);
+        setResumedNotice(null);
+        maxWatchedTimeRef.current = 0;
+        verifiedWatchedSecondsRef.current = 0;
+        lastSafeTimeRef.current = 0;
+        pendingResumeTimeRef.current = 0;
+        hasAppliedResumeRef.current = true;
+        const el = videoElementRef.current;
+        if (el) {
+          el.currentTime = 0;
+          el.playbackRate = 1;
+        }
+      } else if (selectedVideoId) {
+        const savedProg = progressMap[selectedVideoId];
+        setVideoFullyWatched(
+          Boolean(savedProg?.videoFullyWatched || savedProg?.passed) ||
+            readVideoWatchedFlag(user.uid, selectedVideoId),
+        );
+      }
+      return next;
+    });
+  };
+
+  // Sync browser fullscreen state and allow Escape key to close mobile theater fullscreen
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreenActive(Boolean(document.fullscreenElement));
+    };
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && theaterFullscreen) {
+        setTheaterFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, [theaterFullscreen]);
+
+  // Save watch progress checkpoint when browser tab becomes hidden or page unloads
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushWatchCheckpointRef.current(true);
+      }
+    };
+    const onBeforeUnload = () => {
+      flushWatchCheckpointRef.current(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, []);
+
+  // Reset sequential stage & hydrate saved DB watch progress whenever the active video changes
   useEffect(() => {
     setViewStage('watch');
     setSelectedAnswers({});
@@ -437,75 +668,146 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     setQuizError(null);
     setEmailDispatchNote(null);
     setCompletionModalOpen(false);
-    setVideoDuration(0);
-    setCurrentPlaybackTime(0);
-    setMaxWatchedTime(0);
     setIsPlaying(false);
     setIsMuted(false);
     setForwardBlockedNotice(null);
-    setDriveEmbedWatchSeconds(0);
-    maxWatchedTimeRef.current = 0;
-    lastSafeTimeRef.current = 0;
+    setResumedNotice(null);
+    setStreamUnavailableMessage(null);
+    setTheaterFullscreen(false);
+    setAdminShowDrivePreview(false);
+    streamAutoRetryRef.current = 0;
+    lastCheckpointAtRef.current = 0;
+    lastCheckpointPctRef.current = -1;
+    pendingCheckpointWatchDeltaRef.current = 0;
+    hasAppliedResumeRef.current = false;
 
-    if (selectedVideoId) {
-      const persistedWatched = readVideoWatchedFlag(user.uid, selectedVideoId);
+    const savedProg = selectedVideoId ? progressMap[selectedVideoId] : undefined;
+    if (selectedVideoId && !adminTestUnwatched) {
+      const dbFull = Boolean(
+        savedProg?.videoFullyWatched || savedProg?.passed || (savedProg?.watchedPercent ?? 0) >= 100,
+      );
+      const persistedWatched = dbFull || readVideoWatchedFlag(user.uid, selectedVideoId);
       setVideoFullyWatched(persistedWatched);
+
+      const savedMax = Math.max(0, Number(savedProg?.maxWatchedSeconds ?? 0) || 0);
+      const savedDur = Math.max(0, Number(savedProg?.videoDurationSeconds ?? 0) || 0);
+      const savedResume = Math.min(
+        savedMax,
+        Math.max(0, Number(savedProg?.lastPlaybackSeconds ?? savedMax) || 0),
+      );
+
+      if (!persistedWatched && savedMax > 1) {
+        maxWatchedTimeRef.current = savedMax;
+        verifiedWatchedSecondsRef.current = savedMax;
+        lastSafeTimeRef.current = savedResume;
+        pendingResumeTimeRef.current = savedResume;
+        setMaxWatchedTime(savedMax);
+        setVerifiedWatchedSeconds(savedMax);
+        setCurrentPlaybackTime(savedResume);
+        setVideoDuration(savedDur > 1 ? savedDur : 0);
+      } else {
+        maxWatchedTimeRef.current = 0;
+        verifiedWatchedSecondsRef.current = 0;
+        lastSafeTimeRef.current = 0;
+        pendingResumeTimeRef.current = 0;
+        setVideoDuration(0);
+        setCurrentPlaybackTime(0);
+        setMaxWatchedTime(0);
+        setVerifiedWatchedSeconds(0);
+      }
     } else {
       setVideoFullyWatched(false);
+      maxWatchedTimeRef.current = 0;
+      verifiedWatchedSecondsRef.current = 0;
+      lastSafeTimeRef.current = 0;
+      pendingResumeTimeRef.current = 0;
+      setVideoDuration(0);
+      setCurrentPlaybackTime(0);
+      setMaxWatchedTime(0);
+      setVerifiedWatchedSeconds(0);
     }
 
     return () => {
+      flushWatchCheckpointRef.current(true);
       if (forwardNoticeTimerRef.current) {
         window.clearTimeout(forwardNoticeTimerRef.current);
       }
     };
-  }, [selectedVideoId, user.uid]);
+  }, [selectedVideoId, user.uid, adminTestUnwatched]);
 
-  // Fallback watch-time verification when a video plays via cross-origin Drive embed
+  // Hydrate saved DB watch progress if Firestore progress arrives after video selection
   useEffect(() => {
-    if (
-      !activeVideo ||
-      !enforceFullVideoWatch ||
-      videoFullyWatched ||
-      viewStage !== 'watch' ||
-      streamMode !== 'drive_embed'
-    ) {
+    if (!selectedVideoId || adminTestUnwatched) return;
+    const savedProg = progressMap[selectedVideoId];
+    if (!savedProg) return;
+    const dbFull = Boolean(
+      savedProg.videoFullyWatched || savedProg.passed || (savedProg.watchedPercent ?? 0) >= 100,
+    );
+    if (dbFull && !videoFullyWatchedRef.current) {
+      setVideoFullyWatched(true);
+      writeVideoWatchedFlag(user.uid, selectedVideoId);
       return;
     }
-
-    const existingSeconds = activeProgress?.watchSeconds ?? 0;
-    if (existingSeconds >= DRIVE_EMBED_MIN_WATCH_SECONDS) {
-      markActiveVideoFullyWatched(activeVideo.id);
-      return;
-    }
-
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
-      setDriveEmbedWatchSeconds((prev) => {
-        const next = prev + 1;
-        if (next >= DRIVE_EMBED_MIN_WATCH_SECONDS) {
-          markActiveVideoFullyWatched(activeVideo.id);
+    const savedMax = Math.max(0, Number(savedProg.maxWatchedSeconds ?? 0) || 0);
+    const savedResume = Math.min(
+      savedMax,
+      Math.max(0, Number(savedProg.lastPlaybackSeconds ?? savedMax) || 0),
+    );
+    if (!dbFull && savedMax > maxWatchedTimeRef.current + 1.5) {
+      maxWatchedTimeRef.current = savedMax;
+      verifiedWatchedSecondsRef.current = Math.max(verifiedWatchedSecondsRef.current, savedMax);
+      setMaxWatchedTime(savedMax);
+      setVerifiedWatchedSeconds(verifiedWatchedSecondsRef.current);
+      if (!hasAppliedResumeRef.current && savedResume > 1) {
+        pendingResumeTimeRef.current = savedResume;
+        const el = videoElementRef.current;
+        if (el && Number.isFinite(el.duration) && el.duration > 2 && el.currentTime < 2) {
+          const targetResume = Math.min(savedResume, savedMax, Math.max(0, el.duration - 1.5));
+          if (targetResume > 1) {
+            hasAppliedResumeRef.current = true;
+            el.currentTime = targetResume;
+            lastSafeTimeRef.current = targetResume;
+            setCurrentPlaybackTime(targetResume);
+            const pct = Math.min(99, Math.round((targetResume / el.duration) * 100));
+            setResumedNotice(
+              `Resumed from ${formatMediaClock(targetResume)} (${pct}% watched) — forwarding remains locked`,
+            );
+          }
         }
-        return next;
-      });
-    }, 1000);
+      }
+    }
+  }, [selectedVideoId, progressMap, adminTestUnwatched, user.uid]);
 
-    return () => window.clearInterval(timer);
-  }, [
-    activeVideo?.id,
-    activeProgress?.watchSeconds,
-    enforceFullVideoWatch,
-    videoFullyWatched,
-    viewStage,
-    streamMode,
-  ]);
-
-  // Resolve direct native HTML5 video stream; seamlessly fall back to embedded Drive player when needed (zero text screens)
+  // Lightweight 250ms anti-seek & speed watchdog (blocks OS media keys, headphone skip, & DevTools)
   useEffect(() => {
-    if (!activeVideo) {
+    if (!enforceFullVideoWatch || viewStage !== 'watch' || streamMode !== 'native') {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const el = videoElementRef.current;
+      if (!el) return;
+      if (el.playbackRate > 1) {
+        el.playbackRate = 1;
+        showForwardBlockedNotice('Fast playback is disabled — please watch at 1x speed.');
+      }
+      if (el.currentTime > maxWatchedTimeRef.current + 1.5) {
+        const safeTime = maxWatchedTimeRef.current;
+        el.currentTime = safeTime;
+        lastSafeTimeRef.current = safeTime;
+        setCurrentPlaybackTime(safeTime);
+        showForwardBlockedNotice('Forwarding is disabled — please watch the full video.');
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [enforceFullVideoWatch, viewStage, streamMode]);
+
+  // Resolve direct native HTML5 video stream; surface a clear warning if direct streaming is unavailable
+  useEffect(() => {
+    if (!activeVideo || requiresPaymentBeforeCourse) {
       setStreamMode('loading');
       setDirectStreamUrl(null);
       setAutoplayMuted(false);
+      setStreamUnavailableMessage(null);
       return;
     }
 
@@ -513,22 +815,28 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     setStreamMode('loading');
     setDirectStreamUrl(null);
     setAutoplayMuted(false);
+    setStreamUnavailableMessage(null);
 
     void resolveDirectVideoStream(activeVideo.driveFileId, controller.signal).then((res) => {
       if (controller.signal.aborted) return;
       if (res.playable && res.streamUrl) {
         setDirectStreamUrl(res.streamUrl);
         setStreamMode('native');
+        setStreamUnavailableMessage(null);
       } else {
         setDirectStreamUrl(null);
-        setStreamMode('drive_embed');
+        setStreamMode('unavailable');
+        setStreamUnavailableMessage(
+          res.message ||
+            'Direct non-forwardable video streaming is unavailable. Make sure this Google Drive file is shared as "Anyone with the link → Viewer".',
+        );
       }
     });
 
     return () => {
       controller.abort();
     };
-  }, [activeVideo?.id, activeVideo?.driveFileId]);
+  }, [activeVideo?.id, activeVideo?.driveFileId, streamRetryNonce, requiresPaymentBeforeCourse]);
 
   // Attempt immediate automatic playback whenever the native stream becomes ready
   const triggerAutoplay = () => {
@@ -561,8 +869,34 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   // Defense-in-depth native player handlers: strictly block seeking ahead & playback speed-up
   const handleNativeLoadedMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     const el = e.currentTarget;
-    if (Number.isFinite(el.duration) && el.duration > 0) {
+    if (Number.isFinite(el.duration) && el.duration > 1) {
       setVideoDuration(el.duration);
+      videoDurationRef.current = el.duration;
+
+      // Cross-session resume from saved DB progress while keeping forwarding strictly locked
+      if (
+        !adminTestUnwatched &&
+        !videoFullyWatchedRef.current &&
+        !hasAppliedResumeRef.current &&
+        pendingResumeTimeRef.current > 1 &&
+        el.duration > 2
+      ) {
+        const targetResume = Math.min(
+          pendingResumeTimeRef.current,
+          maxWatchedTimeRef.current,
+          Math.max(0, el.duration - 1.5),
+        );
+        if (targetResume > 1) {
+          hasAppliedResumeRef.current = true;
+          el.currentTime = targetResume;
+          lastSafeTimeRef.current = targetResume;
+          setCurrentPlaybackTime(targetResume);
+          const pct = Math.min(99, Math.round((targetResume / el.duration) * 100));
+          setResumedNotice(
+            `Resumed from ${formatMediaClock(targetResume)} (${pct}% watched) — forwarding remains locked`,
+          );
+        }
+      }
     }
     if (enforceFullVideoWatch && el.playbackRate > 1) {
       el.playbackRate = 1;
@@ -572,9 +906,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const handleNativeTimeUpdate = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     const el = e.currentTarget;
     const nowTime = el.currentTime;
-    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : videoDuration;
-    if (dur > 0 && dur !== videoDuration) {
+    const dur = Number.isFinite(el.duration) && el.duration > 1 ? el.duration : videoDuration;
+    if (dur > 1 && dur !== videoDuration) {
       setVideoDuration(dur);
+      videoDurationRef.current = dur;
     }
 
     if (enforceFullVideoWatch) {
@@ -594,21 +929,30 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       }
 
       const delta = nowTime - lastSafeTimeRef.current;
-      if (delta >= 0 && delta <= 1.75 && nowTime > maxWatchedTimeRef.current) {
-        maxWatchedTimeRef.current = nowTime;
+      if (!el.paused && delta > 0 && delta <= 1.25) {
+        verifiedWatchedSecondsRef.current += delta;
+        pendingCheckpointWatchDeltaRef.current += delta;
+        if (nowTime > maxWatchedTimeRef.current) {
+          maxWatchedTimeRef.current = nowTime;
+        }
       }
 
       lastSafeTimeRef.current = nowTime;
       setCurrentPlaybackTime(nowTime);
       setMaxWatchedTime(maxWatchedTimeRef.current);
+      setVerifiedWatchedSeconds(verifiedWatchedSecondsRef.current);
 
+      // Dual-signal unlock: both frontier reached end AND continuous 1x playback covered >=95% of duration
       if (
         activeVideo &&
         !videoFullyWatched &&
-        dur > 0 &&
-        maxWatchedTimeRef.current >= Math.max(0, dur - 1.5)
+        dur > 1 &&
+        maxWatchedTimeRef.current >= Math.max(0, dur - 1.5) &&
+        verifiedWatchedSecondsRef.current >= Math.max(1, dur * 0.95)
       ) {
         markActiveVideoFullyWatched(activeVideo.id);
+      } else {
+        flushWatchProgressCheckpoint(false);
       }
       return;
     }
@@ -619,6 +963,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       setMaxWatchedTime(nowTime);
     }
     setCurrentPlaybackTime(nowTime);
+    flushWatchProgressCheckpoint(false);
   };
 
   const handleNativeSeeking = (e: React.SyntheticEvent<HTMLVideoElement>) => {
@@ -648,22 +993,35 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     setIsPlaying(false);
     if (!activeVideo) return;
 
-    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : videoDuration;
-    if (enforceFullVideoWatch && dur > 0 && maxWatchedTimeRef.current < Math.max(0, dur - 2.0)) {
-      const safeTime = maxWatchedTimeRef.current;
-      el.currentTime = safeTime;
-      lastSafeTimeRef.current = safeTime;
-      setCurrentPlaybackTime(safeTime);
-      showForwardBlockedNotice('Please watch the complete video without forwarding.');
+    const dur = Number.isFinite(el.duration) && el.duration > 1 ? el.duration : videoDuration;
+    if (enforceFullVideoWatch) {
+      const frontierReached = dur > 1 && maxWatchedTimeRef.current >= Math.max(0, dur - 2.0);
+      const continuousWatched = dur > 1 && verifiedWatchedSecondsRef.current >= Math.max(1, dur * 0.94);
+
+      if (!frontierReached || !continuousWatched) {
+        const safeTime = maxWatchedTimeRef.current;
+        el.currentTime = safeTime;
+        lastSafeTimeRef.current = safeTime;
+        setCurrentPlaybackTime(safeTime);
+        showForwardBlockedNotice('Please watch the complete video without forwarding.');
+        return;
+      }
+
+      maxWatchedTimeRef.current = dur;
+      verifiedWatchedSecondsRef.current = Math.max(verifiedWatchedSecondsRef.current, dur);
+      setMaxWatchedTime(dur);
+      setVerifiedWatchedSeconds(verifiedWatchedSecondsRef.current);
+      setCurrentPlaybackTime(dur);
+      markActiveVideoFullyWatched(activeVideo.id);
       return;
     }
 
-    if (dur > 0) {
+    if (dur > 1) {
       maxWatchedTimeRef.current = dur;
       setMaxWatchedTime(dur);
       setCurrentPlaybackTime(dur);
+      markActiveVideoFullyWatched(activeVideo.id);
     }
-    markActiveVideoFullyWatched(activeVideo.id);
   };
 
   const handleTogglePlayPause = () => {
@@ -688,11 +1046,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     setCurrentPlaybackTime(target);
   };
 
-  const handleProgressBarClick = (e: React.MouseEvent<HTMLDivElement>) => {
+  const seekProgressAtClientX = (clientX: number, targetEl: HTMLDivElement) => {
     const el = videoElementRef.current;
-    if (!el || videoDuration <= 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    if (!el || videoDuration <= 1) return;
+    const rect = targetEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     const targetTime = ratio * videoDuration;
 
     if (enforceFullVideoWatch && targetTime > maxWatchedTimeRef.current + 0.25) {
@@ -703,6 +1062,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     el.currentTime = targetTime;
     lastSafeTimeRef.current = targetTime;
     setCurrentPlaybackTime(targetTime);
+  };
+
+  const handleProgressBarClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    seekProgressAtClientX(e.clientX, e.currentTarget);
   };
 
   const handleToggleMute = () => {
@@ -717,12 +1080,21 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   };
 
   const handleToggleFullscreen = () => {
+    if (theaterFullscreen) {
+      setTheaterFullscreen(false);
+      return;
+    }
     const container = playerContainerRef.current;
     if (!container) return;
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {});
     } else if (typeof container.requestFullscreen === 'function') {
-      void container.requestFullscreen().catch(() => {});
+      void container.requestFullscreen().catch(() => {
+        // Mobile Safari / restricted iframes: gracefully use CSS theater fullscreen without native seekbars
+        setTheaterFullscreen(true);
+      });
+    } else {
+      setTheaterFullscreen(true);
     }
   };
 
@@ -1304,8 +1676,9 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   const completionPct =
     trackVideos.length > 0 ? Math.round((completedCount / trackVideos.length) * 100) : 0;
 
-  const trackTitle =
-    track === 'operations'
+  const trackTitle = activeCustomAudience
+    ? activeCustomAudience.name
+    : track === 'operations'
       ? 'Operations Training'
       : track === 'sales'
         ? 'Sales Training'
@@ -1328,18 +1701,104 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       ? activeVideo.certificateTrigger
       : null;
 
-  const activeCertificateRoleKey = resolveCertificateRoleKey(track, activeVideo?.audiences);
-  const activeCertificateRoleInfo = CERTIFICATE_ROLE_CONFIG[activeCertificateRoleKey];
+  const resolvedCertAudience = useMemo(
+    () =>
+      resolveCertificateAudienceFromHistory({
+        activeTrack: track,
+        activeCustomAudience,
+        videoAudiences: activeVideo?.audiences,
+        teamAccess: teamAccessRecord,
+        customAudiences,
+        userProgress: progressMap,
+        videos,
+        isAdmin,
+      }),
+    [
+      track,
+      activeCustomAudience,
+      activeVideo?.audiences,
+      teamAccessRecord,
+      customAudiences,
+      progressMap,
+      videos,
+      isAdmin,
+    ],
+  );
 
-  const activeCertificateTitle =
-    activeCertificateKind === 'preliminary'
+  const activeCertificateRoleKey = resolvedCertAudience.roleKey;
+  const activeCertificateRoleInfo = CERTIFICATE_ROLE_CONFIG[activeCertificateRoleKey];
+  const activeCustomCertTitle = resolvedCertAudience.customCertificateTitle;
+
+  const activeCertificateTitle = activeCustomCertTitle
+    ? `${
+        activeCertificateKind === 'preliminary'
+          ? 'Preliminary Training Certificate'
+          : 'Course Completion Certificate'
+      } — ${activeCustomCertTitle}`
+    : activeCertificateKind === 'preliminary'
       ? `Preliminary Training Certificate (${activeCertificateRoleInfo.roleTitle})`
       : `${(activeVideo?.certificateCourseTitle ?? '').trim() || activeCertificateRoleInfo.defaultCourseTitle} (${activeCertificateRoleInfo.roleTitle})`;
 
+  const handlePayForCustomAudience = async (purpose: 'course' | 'certificate') => {
+    if (!activeCustomAudience) return;
+    setPayingAudience(true);
+    setPaymentError(null);
+    setPaymentSuccessNote(null);
+    try {
+      const receipt = await launchRazorpayCheckout({
+        audience: activeCustomAudience,
+        learnerName: learnerDisplayName,
+        learnerEmail: userEmail,
+        learnerPhone: userProfile?.phone || '',
+      });
+      await recordVerifiedAudiencePayment({
+        user,
+        audience: activeCustomAudience,
+        razorpayOrderId: receipt.razorpayOrderId,
+        razorpayPaymentId: receipt.razorpayPaymentId,
+        verificationSignature: receipt.verificationSignature,
+      });
+      setLocalPaidOverride(true);
+      setPaymentSuccessNote(
+        purpose === 'course'
+          ? `Payment confirmed (${activeCustomAudience.paymentCurrency} ${activeCustomAudience.paymentAmount}). Course access is now unlocked.`
+          : `Payment confirmed (${activeCustomAudience.paymentCurrency} ${activeCustomAudience.paymentAmount}). Your certificate is now unlocked for download.`,
+      );
+      void pushCrmPortalSyncEvent({
+        eventType: 'audience_payment_completed',
+        email: userEmail,
+        fullName: learnerDisplayName,
+        audienceName: activeCustomAudience.name,
+        paymentStatus: 'paid',
+        paymentAmount: activeCustomAudience.paymentAmount,
+        paymentCurrency: activeCustomAudience.paymentCurrency,
+        razorpayPaymentId: receipt.razorpayPaymentId,
+      });
+    } catch (err) {
+      setPaymentError(
+        err instanceof Error ? err.message : 'Unable to complete Razorpay payment.',
+      );
+    } finally {
+      setPayingAudience(false);
+    }
+  };
+
   const triggerMilestoneEmails = async (video: TrainingVideo) => {
     const dispatchedLabels: string[] = [];
-    const roleKey = resolveCertificateRoleKey(track, video.audiences);
+    const resolvedForVideo = resolveCertificateAudienceFromHistory({
+      activeTrack: track,
+      activeCustomAudience,
+      videoAudiences: video.audiences,
+      teamAccess: teamAccessRecord,
+      customAudiences,
+      userProgress: progressMap,
+      videos,
+      isAdmin,
+    });
+    const roleKey = resolvedForVideo.roleKey;
     const roleInfo = CERTIFICATE_ROLE_CONFIG[roleKey];
+    const resolvedRoleTitle = resolvedForVideo.customCertificateTitle || roleInfo.roleTitle;
+    const certSlug = resolvedForVideo.audienceId || undefined;
 
     // 1. Check if all pre-onboarding videos in this track are now passed
     if (video.onboardingStage === 'pre_onboarding' && preVideos.length > 0) {
@@ -1347,12 +1806,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         (v) => v.id === video.id || Boolean(progressMap[v.id]?.passed),
       );
       if (allPreNowPassed) {
-        const trackLabel = getTeamDisplayLabel(track);
+        const trackLabel = activeCustomAudience ? activeCustomAudience.name : getTeamDisplayLabel(track);
         const res = await sendLearnerLifecycleEmail({
           eventType: 'onboarding_completed',
           learnerName: learnerDisplayName,
           trackLabel,
-          dedupeKey: `onboarding_done_${user.uid}_${track}`,
+          dedupeKey: `onboarding_done_${user.uid}_${activeCustomAudience?.id ?? track}`,
         });
         if (res.ok) {
           dispatchedLabels.push('Onboarding Completion email');
@@ -1362,13 +1821,14 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
           learnerName: learnerDisplayName,
           trackLabel,
           videoTitle: video.title,
-          dedupeKey: `admin_onboarding_done_${user.uid}_${track}`,
+          dedupeKey: `admin_onboarding_done_${user.uid}_${activeCustomAudience?.id ?? track}`,
         });
         void pushCrmPortalSyncEvent({
           eventType: 'onboarding_completed',
           email: userEmail,
           fullName: learnerDisplayName,
           trackLabel,
+          audienceName: activeCustomAudience?.name,
         });
       }
     }
@@ -1410,20 +1870,25 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     };
 
     // 2. Preliminary Training Certificate email (Mail #1) -> followed strictly by Sales Contract Automation (Mail #2)
-    if (video.certificateTrigger === 'preliminary') {
-      const certId = buildCertificateId(user.uid, video.id, 'preliminary', roleKey);
+    if (video.certificateTrigger === 'preliminary' && !requiresPaymentBeforeCertificate) {
+      const certId = buildCertificateId(user.uid, video.id, 'preliminary', roleKey, certSlug);
       const issueDate = formatCertificateDate();
-      const res = await sendLearnerLifecycleEmail({
-        eventType: 'preliminary_certificate',
-        learnerName: learnerDisplayName,
-        certificateId: certId,
-        issueDate,
-        roleTitle: roleInfo.roleTitle,
-        videoTitle: video.title,
-        dedupeKey: `cert_prelim_${user.uid}_${video.id}_${roleKey}`,
-      });
-      if (res.ok) {
-        dispatchedLabels.push('Preliminary Training Certificate email');
+      try {
+        const res = await sendLearnerLifecycleEmail({
+          eventType: 'preliminary_certificate',
+          learnerName: learnerDisplayName,
+          certificateId: certId,
+          issueDate,
+          roleTitle: resolvedRoleTitle,
+          videoTitle: video.title,
+          gbpGuideVideoUrl: portalSettings?.gbpGuideVideoUrl?.trim() || undefined,
+          dedupeKey: `cert_prelim_${user.uid}_${video.id}_${certSlug ?? roleKey}`,
+        });
+        if (res.ok) {
+          dispatchedLabels.push('Preliminary Training Certificate email');
+        }
+      } catch (err) {
+        console.warn('Preliminary certificate email error:', err);
       }
       void sendAdminAlertEmail({
         eventType: 'certificate_issued',
@@ -1431,9 +1896,9 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         certificateType: 'preliminary',
         certificateId: certId,
         issueDate,
-        roleTitle: roleInfo.roleTitle,
+        roleTitle: resolvedRoleTitle,
         videoTitle: video.title,
-        dedupeKey: `admin_cert_prelim_${user.uid}_${video.id}_${roleKey}`,
+        dedupeKey: `admin_cert_prelim_${user.uid}_${video.id}_${certSlug ?? roleKey}`,
       });
       void pushCrmPortalSyncEvent({
         eventType: 'certificate_issued',
@@ -1441,7 +1906,8 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         fullName: learnerDisplayName,
         certificateType: 'preliminary',
         certificateId: certId,
-        roleTitle: roleInfo.roleTitle,
+        roleTitle: resolvedRoleTitle,
+        audienceName: resolvedForVideo.audienceName,
         issueDate,
       });
 
@@ -1450,23 +1916,29 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     }
 
     // 3. Course Completion Certificate email (Mail #1) -> plus Sales Contract safety check if none exists yet
-    if (video.certificateTrigger === 'course_completion') {
-      const certId = buildCertificateId(user.uid, video.id, 'course_completion', roleKey);
+    if (video.certificateTrigger === 'course_completion' && !requiresPaymentBeforeCertificate) {
+      const certId = buildCertificateId(user.uid, video.id, 'course_completion', roleKey, certSlug);
       const issueDate = formatCertificateDate();
       const courseTitle =
-        (video.certificateCourseTitle ?? '').trim() || roleInfo.defaultCourseTitle;
-      const res = await sendLearnerLifecycleEmail({
-        eventType: 'course_completion_certificate',
-        learnerName: learnerDisplayName,
-        certificateId: certId,
-        issueDate,
-        roleTitle: roleInfo.roleTitle,
-        courseTitle,
-        videoTitle: video.title,
-        dedupeKey: `cert_course_${user.uid}_${video.id}_${roleKey}`,
-      });
-      if (res.ok) {
-        dispatchedLabels.push('Course Completion Certificate email');
+        resolvedForVideo.customCertificateTitle ||
+        (video.certificateCourseTitle ?? '').trim() ||
+        roleInfo.defaultCourseTitle;
+      try {
+        const res = await sendLearnerLifecycleEmail({
+          eventType: 'course_completion_certificate',
+          learnerName: learnerDisplayName,
+          certificateId: certId,
+          issueDate,
+          roleTitle: resolvedRoleTitle,
+          courseTitle,
+          videoTitle: video.title,
+          dedupeKey: `cert_course_${user.uid}_${video.id}_${certSlug ?? roleKey}`,
+        });
+        if (res.ok) {
+          dispatchedLabels.push('Course Completion Certificate email');
+        }
+      } catch (err) {
+        console.warn('Course completion certificate email error:', err);
       }
       void sendAdminAlertEmail({
         eventType: 'certificate_issued',
@@ -1474,9 +1946,9 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         certificateType: 'course_completion',
         certificateId: certId,
         issueDate,
-        roleTitle: roleInfo.roleTitle,
+        roleTitle: resolvedRoleTitle,
         videoTitle: video.title,
-        dedupeKey: `admin_cert_course_${user.uid}_${video.id}_${roleKey}`,
+        dedupeKey: `admin_cert_course_${user.uid}_${video.id}_${certSlug ?? roleKey}`,
       });
       void pushCrmPortalSyncEvent({
         eventType: 'certificate_issued',
@@ -1484,7 +1956,8 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         fullName: learnerDisplayName,
         certificateType: 'course_completion',
         certificateId: certId,
-        roleTitle: roleInfo.roleTitle,
+        roleTitle: resolvedRoleTitle,
+        audienceName: resolvedForVideo.audienceName,
         issueDate,
       });
 
@@ -1535,7 +2008,9 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         const upcomingRes = await sendLearnerLifecycleEmail({
           eventType: 'upcoming_due_modules_reminder',
           learnerName: learnerDisplayName,
-          trackLabel: getTeamDisplayLabel(track),
+          trackLabel: activeCustomAudience
+            ? activeCustomAudience.name
+            : getTeamDisplayLabel(track),
           reason: 'next_module_unlocked',
           modules: upcomingPayload,
           dedupeKey: `upcoming_unlocked_${user.uid}_${nextSequentialVideo.id}`,
@@ -1563,17 +2038,21 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
       activeVideo.id,
       activeCertificateKind,
       activeCertificateRoleKey,
+      resolvedCertAudience.audienceId,
     );
     return {
       certificateType: activeCertificateKind,
       roleKey: activeCertificateRoleKey,
+      customCertificateTitle: activeCustomCertTitle,
+      audienceName: resolvedCertAudience.audienceName,
       recipientName: learnerDisplayName,
       recipientEmail: userEmail,
       certificateId,
       issueDate,
       courseTitle:
         activeCertificateKind === 'course_completion'
-          ? (activeVideo.certificateCourseTitle ?? '').trim() ||
+          ? activeCustomCertTitle ||
+            (activeVideo.certificateCourseTitle ?? '').trim() ||
             activeCertificateRoleInfo.defaultCourseTitle
           : undefined,
       moduleTitle: activeVideo.title,
@@ -1581,6 +2060,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   };
 
   const handleDownloadActiveCertificate = async () => {
+    if (requiresPaymentBeforeCertificate) {
+      await handlePayForCustomAudience('certificate');
+      return;
+    }
     const certParams = buildActiveCertificateParams();
     if (!certParams) return;
     setDownloadingCert(true);
@@ -1592,6 +2075,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
   };
 
   const handlePrintActiveCertificate = async () => {
+    if (requiresPaymentBeforeCertificate) {
+      await handlePayForCustomAudience('certificate');
+      return;
+    }
     const certParams = buildActiveCertificateParams();
     if (!certParams) return;
     setDownloadingCert(true);
@@ -1623,7 +2110,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
     setSubmittingQuiz(true);
     setQuizError(null);
     try {
-      const result = await submitQuestionnaireAttempt(user, activeVideo, selectedAnswers);
+      const result = await submitQuestionnaireAttempt(user, activeVideo, selectedAnswers, {
+        completedTrack: track,
+        completedAudienceId: activeCustomAudience?.id,
+      });
       setQuizResult(result);
 
       if (result.passed) {
@@ -1772,7 +2262,13 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setAdminUnlockAll((prev) => !prev)}
+                onClick={() => {
+                  setAdminUnlockAll((prev) => {
+                    const next = !prev;
+                    if (next) setAdminTestUnwatched(false);
+                    return next;
+                  });
+                }}
                 className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   adminUnlockAll
                     ? 'bg-teal-50 border-teal-200 text-[#0D2C45]'
@@ -1781,6 +2277,23 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
               >
                 {adminUnlockAll ? 'Admin Preview: All Unlocked' : 'Admin Preview: Enforced Gating'}
               </button>
+              {!adminUnlockAll && (
+                <button
+                  type="button"
+                  onClick={handleToggleAdminTestUnwatched}
+                  title="Simulates a brand-new unwatched learner locally without modifying Firestore progress"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    adminTestUnwatched
+                      ? 'bg-amber-100 border-amber-300 text-amber-950'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>
+                    {adminTestUnwatched ? 'Testing as Unwatched (Exit)' : 'Test as Unwatched'}
+                  </span>
+                </button>
+              )}
             </>
           )}
           <div className="min-w-[190px]">
@@ -1871,7 +2384,68 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
         </div>
       )}
 
-      {/* Main Split: Sequential Playlist + Active Single-Step Window (Video OR Questionnaire) */}
+      {paymentSuccessNote && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-xs text-emerald-900 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{paymentSuccessNote}</span>
+        </div>
+      )}
+
+      {paymentError && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-4 text-xs text-red-800 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+          <span>{paymentError}</span>
+        </div>
+      )}
+
+      {/* Optional Razorpay Course Access Gate (Pay Before Course) */}
+      {requiresPaymentBeforeCourse && activeCustomAudience ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-8 max-w-2xl mx-auto text-center space-y-5">
+          <div className="w-12 h-12 rounded-full bg-teal-50 border border-teal-200 text-[#1F6E82] flex items-center justify-center mx-auto">
+            <CreditCard className="w-6 h-6" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-lg font-bold text-slate-900">
+              Complete Payment to Start {activeCustomAudience.name}
+            </h2>
+            <p className="text-sm text-slate-600">
+              Enrollment unlocks all{' '}
+              <strong className="font-mono">{trackVideos.length}</strong> training module
+              {trackVideos.length === 1 ? '' : 's'} and your official{' '}
+              <strong>{activeCustomAudience.certificateTitle}</strong> certificate upon completion.
+            </p>
+          </div>
+          <div className="inline-flex items-baseline gap-2 px-5 py-3 rounded-xl bg-slate-50 border border-slate-200">
+            <span className="text-xs font-medium text-slate-500 uppercase">Course Fee</span>
+            <span className="text-2xl font-bold font-mono text-slate-900 tabular-nums">
+              {activeCustomAudience.paymentCurrency}{' '}
+              {activeCustomAudience.paymentAmount.toLocaleString()}
+            </span>
+          </div>
+          {razorpayGatewayStatus && !razorpayGatewayStatus.configured && (
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 max-w-md mx-auto">
+              Online Razorpay checkout is currently being configured by the administrator. Please
+              contact RAC Forge admin to activate checkout or waive your course fee.
+            </p>
+          )}
+          <div>
+            <button
+              type="button"
+              disabled={payingAudience}
+              onClick={() => void handlePayForCustomAudience('course')}
+              className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[44px] text-sm font-semibold text-white bg-[#0D2C45] hover:bg-[#143d5e] disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
+            >
+              <CreditCard className="w-4 h-4" />
+              <span>
+                {payingAudience
+                  ? 'Processing Payment...'
+                  : `Pay ${activeCustomAudience.paymentCurrency} ${activeCustomAudience.paymentAmount.toLocaleString()} & Start Course`}
+              </span>
+            </button>
+          </div>
+        </div>
+      ) : (
+      /* Main Split: Sequential Playlist + Active Single-Step Window (Video OR Questionnaire) */
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Clean Video Playlist */}
         <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -2005,10 +2579,18 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
                             {canShowAdminMeta && (
                               <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                #{getVideoOrderForTrack(video, track)}
+                                #{getModuleOrderNumber(video)}
                               </span>
                             )}
                           </div>
+
+                          {!isPassed && (prog?.watchedPercent ?? 0) > 0 && (
+                            <p className="text-[11px] font-mono text-[#1F6E82] font-semibold mt-1 tabular-nums">
+                              {prog?.videoFullyWatched || (prog?.watchedPercent ?? 0) >= 100
+                                ? '100% watched · Ready for quiz'
+                                : `${prog?.watchedPercent ?? 0}% watched (saved)`}
+                            </p>
+                          )}
 
                           {hasCert && (
                             <p className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 mt-1">
@@ -2095,7 +2677,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
                             {formatStageLabel(activeVideo.onboardingStage)} · #
-                            {getVideoOrderForTrack(activeVideo, track)}
+                            {getModuleOrderNumber(activeVideo)}
                           </span>
                         </>
                       )}
@@ -2107,13 +2689,23 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     {isActivePassed && activeCertificateKind && (
                       <button
                         type="button"
-                        disabled={downloadingCert}
+                        disabled={downloadingCert || payingAudience}
                         onClick={() => void handleDownloadActiveCertificate()}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors cursor-pointer"
                       >
-                        <Award className="w-3.5 h-3.5 text-amber-700" />
+                        {requiresPaymentBeforeCertificate ? (
+                          <CreditCard className="w-3.5 h-3.5 text-amber-700" />
+                        ) : (
+                          <Award className="w-3.5 h-3.5 text-amber-700" />
+                        )}
                         <span>
-                          {downloadingCert ? 'Generating PDF...' : 'Download Certificate'}
+                          {payingAudience
+                            ? 'Processing Payment...'
+                            : downloadingCert
+                              ? 'Generating PDF...'
+                              : requiresPaymentBeforeCertificate && activeCustomAudience
+                                ? `Pay ${activeCustomAudience.paymentCurrency} ${activeCustomAudience.paymentAmount.toLocaleString()} & Download Cert`
+                                : 'Download Certificate'}
                         </span>
                       </button>
                     )}
@@ -2125,6 +2717,22 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     )}
                   </div>
                 </div>
+
+                {resumedNotice && !videoFullyWatched && (
+                  <div className="px-6 py-2 bg-teal-50/70 border-b border-teal-200/70 text-xs text-[#0D2C45] flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <Clock className="w-3.5 h-3.5 text-[#1F6E82] shrink-0" />
+                      <span>{resumedNotice}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setResumedNotice(null)}
+                      className="text-[11px] font-semibold text-slate-500 hover:text-slate-900 cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
 
                 {/* 24-Hour Per-Video Deadline Strip */}
                 {activeDeadline &&
@@ -2164,22 +2772,29 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     </div>
                   )}
 
-                {/* Seamless Video Player — Non-Forwardable Native Stream or Embedded Drive Fallback */}
+                {/* Seamless Video Player — Strict Non-Forwardable Native Stream or Unavailable Warning */}
                 <div
                   ref={playerContainerRef}
                   tabIndex={0}
                   onKeyDown={handlePlayerKeyDown}
-                  className="aspect-video w-full bg-slate-950 relative flex items-center justify-center overflow-hidden outline-none select-none"
+                  className={
+                    theaterFullscreen
+                      ? 'fixed inset-0 z-50 bg-black flex items-center justify-center outline-none select-none'
+                      : 'aspect-video w-full bg-slate-950 relative flex items-center justify-center overflow-hidden outline-none select-none'
+                  }
                 >
                   {streamMode === 'loading' && (
-                    <div className="w-8 h-8 rounded-full border-2 border-slate-700 border-t-teal-400 animate-spin" />
+                    <div className="flex flex-col items-center gap-3 text-slate-300">
+                      <div className="w-8 h-8 rounded-full border-2 border-slate-700 border-t-teal-400 animate-spin" />
+                      <span className="text-xs font-medium">Preparing secure video stream...</span>
+                    </div>
                   )}
 
                   {streamMode === 'native' && directStreamUrl && (
                     <>
                       <video
                         ref={videoElementRef}
-                        key={activeVideo.id}
+                        key={`${activeVideo.id}-${streamRetryNonce}`}
                         src={directStreamUrl}
                         autoPlay
                         controls={!enforceFullVideoWatch}
@@ -2192,11 +2807,16 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                           if (enforceFullVideoWatch) e.preventDefault();
                         }}
                         onLoadedMetadata={handleNativeLoadedMetadata}
+                        onDurationChange={handleNativeLoadedMetadata}
                         onLoadedData={triggerAutoplay}
                         onPlay={() => setIsPlaying(true)}
-                        onPause={() => setIsPlaying(false)}
+                        onPause={() => {
+                          setIsPlaying(false);
+                          flushWatchProgressCheckpoint(true);
+                        }}
                         onTimeUpdate={handleNativeTimeUpdate}
                         onSeeking={handleNativeSeeking}
+                        onSeeked={handleNativeSeeking}
                         onRateChange={handleNativeRateChange}
                         onVolumeChange={(e) => {
                           const mutedNow = e.currentTarget.muted || e.currentTarget.volume === 0;
@@ -2206,8 +2826,33 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                           }
                         }}
                         onEnded={handleNativeEnded}
-                        onError={() => {
-                          setStreamMode('drive_embed');
+                        onError={(e) => {
+                          const mediaErr = e.currentTarget.error;
+                          // Ignore normal aborts triggered by switching modules or reloading stream
+                          if (mediaErr?.code === 1) {
+                            return;
+                          }
+                          // Auto-retry once silently on transient network stream interruption
+                          if (mediaErr?.code === 2 && streamAutoRetryRef.current < 1) {
+                            streamAutoRetryRef.current += 1;
+                            setStreamRetryNonce((n) => n + 1);
+                            return;
+                          }
+                          console.warn('Direct video playback error:', {
+                            code: mediaErr?.code,
+                            message: mediaErr?.message,
+                            fileId: activeVideo.driveFileId,
+                          });
+                          setStreamMode('unavailable');
+                          if (mediaErr?.code === 3 || mediaErr?.code === 4) {
+                            setStreamUnavailableMessage(
+                              `Browser could not decode this video format (Error ${mediaErr.code}). Please verify the Google Drive file is a standard H.264 MP4 video and shared as "Anyone with the link → Viewer".`,
+                            );
+                          } else {
+                            setStreamUnavailableMessage(
+                              `Direct video playback was interrupted (Error ${mediaErr?.code ?? 'network'}). Please click Retry Direct Stream or ensure the Google Drive file is shared as "Anyone with the link → Viewer".`,
+                            );
+                          }
                         }}
                         className={`w-full h-full object-contain bg-black ${enforceFullVideoWatch ? 'cursor-pointer' : ''}`}
                       />
@@ -2231,7 +2876,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                             setIsMuted(false);
                             setAutoplayMuted(false);
                           }}
-                          className="absolute top-4 right-4 z-20 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0D2C45]/95 border border-white/20 rounded-lg shadow-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
+                          className="absolute top-4 right-4 z-20 inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45]/95 border border-white/20 rounded-lg shadow-lg hover:bg-[#143d5e] transition-colors cursor-pointer"
                         >
                           <Volume2 className="w-4 h-4 text-teal-300" />
                           <span>Unmute Audio</span>
@@ -2240,8 +2885,8 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
 
                       {/* Custom Non-Forwardable Controls for Learners Before Passing */}
                       {enforceFullVideoWatch && (
-                        <div className="absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/90 via-black/70 to-transparent px-3 sm:px-4 pt-6 pb-2.5 space-y-2">
-                          {/* Non-Forwardable Scrubber (Rewind allowed; forward jump blocked) */}
+                        <div className="absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-4 pt-7 pb-2.5 space-y-2">
+                          {/* Non-Forwardable Scrubber (Rewind allowed; forward jump strictly blocked) */}
                           <div
                             role="slider"
                             aria-label="Video progress (forwarding disabled)"
@@ -2249,14 +2894,20 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                             aria-valuemax={Math.round(videoDuration)}
                             aria-valuenow={Math.round(currentPlaybackTime)}
                             onClick={handleProgressBarClick}
-                            className="group relative h-3 flex items-center cursor-pointer"
+                            onTouchStart={(e) => {
+                              const touch = e.touches[0];
+                              if (touch) {
+                                seekProgressAtClientX(touch.clientX, e.currentTarget);
+                              }
+                            }}
+                            className="group relative h-5 flex items-center cursor-pointer touch-none"
                           >
                             <div className="w-full h-1.5 bg-white/25 rounded-full overflow-hidden relative">
                               <div
                                 className="absolute inset-y-0 left-0 bg-teal-400/45 rounded-full transition-all"
                                 style={{
                                   width: `${
-                                    videoDuration > 0
+                                    videoDuration > 1
                                       ? Math.min(100, (maxWatchedTime / videoDuration) * 100)
                                       : 0
                                   }%`,
@@ -2266,7 +2917,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                                 className="absolute inset-y-0 left-0 bg-teal-400 rounded-full"
                                 style={{
                                   width: `${
-                                    videoDuration > 0
+                                    videoDuration > 1
                                       ? Math.min(100, (currentPlaybackTime / videoDuration) * 100)
                                       : 0
                                   }%`,
@@ -2274,10 +2925,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                               />
                             </div>
                             <div
-                              className="w-3 h-3 rounded-full bg-white shadow border border-teal-500 absolute -translate-x-1/2 pointer-events-none"
+                              className="w-3.5 h-3.5 rounded-full bg-white shadow border border-teal-500 absolute -translate-x-1/2 pointer-events-none"
                               style={{
                                 left: `${
-                                  videoDuration > 0
+                                  videoDuration > 1
                                     ? Math.min(100, (currentPlaybackTime / videoDuration) * 100)
                                     : 0
                                 }%`,
@@ -2286,12 +2937,12 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                           </div>
 
                           <div className="flex items-center justify-between gap-2 text-white">
-                            <div className="flex items-center gap-1.5 sm:gap-2">
+                            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                               <button
                                 type="button"
                                 onClick={handleTogglePlayPause}
                                 aria-label={isPlaying ? 'Pause video' : 'Play video'}
-                                className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white/15 hover:bg-white/25 transition-colors cursor-pointer"
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-white/15 hover:bg-white/25 transition-colors cursor-pointer shrink-0"
                               >
                                 {isPlaying ? (
                                   <Pause className="w-4 h-4" />
@@ -2305,40 +2956,43 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                                 onClick={handleRewindTenSeconds}
                                 title="Rewind 10 seconds"
                                 aria-label="Rewind 10 seconds"
-                                className="inline-flex items-center gap-1 px-2.5 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium transition-colors cursor-pointer"
+                                className="inline-flex items-center justify-center gap-1 px-2.5 min-w-[44px] min-h-[44px] rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium transition-colors cursor-pointer shrink-0"
                               >
                                 <RotateCcw className="w-3.5 h-3.5" />
                                 <span className="hidden sm:inline">-10s</span>
                               </button>
 
-                              <span className="font-mono text-[11px] sm:text-xs text-slate-200 tabular-nums ml-1">
+                              <span className="font-mono text-[11px] sm:text-xs text-slate-200 tabular-nums whitespace-nowrap">
                                 {formatMediaClock(currentPlaybackTime)} /{' '}
                                 {formatMediaClock(videoDuration)}
                               </span>
 
                               {videoFullyWatched ? (
-                                <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[11px] font-semibold">
-                                  <CheckCircle2 className="w-3 h-3" />
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[11px] font-semibold whitespace-nowrap">
+                                  <CheckCircle2 className="w-3 h-3 shrink-0" />
                                   <span>Watched</span>
                                 </span>
                               ) : (
-                                <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 text-slate-200 text-[11px] font-medium tabular-nums">
-                                  <Lock className="w-3 h-3 text-teal-300" />
-                                  <span>
-                                    {videoDuration > 0
-                                      ? `${Math.min(100, Math.round((maxWatchedTime / videoDuration) * 100))}% watched · No Forwarding`
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 text-slate-200 text-[11px] font-medium tabular-nums whitespace-nowrap">
+                                  <Lock className="w-3 h-3 text-teal-300 shrink-0" />
+                                  <span className="sm:hidden">
+                                    {videoDuration > 1 ? `${watchedPercent}%` : 'Locked'}
+                                  </span>
+                                  <span className="hidden sm:inline">
+                                    {videoDuration > 1
+                                      ? `${watchedPercent}% watched · No Forwarding`
                                       : 'No Forwarding'}
                                   </span>
                                 </span>
                               )}
                             </div>
 
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
                                 onClick={handleToggleMute}
                                 aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
-                                className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
                               >
                                 {isMuted ? (
                                   <VolumeX className="w-4 h-4 text-rose-300" />
@@ -2350,10 +3004,18 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                               <button
                                 type="button"
                                 onClick={handleToggleFullscreen}
-                                aria-label="Toggle fullscreen"
-                                className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
+                                aria-label={
+                                  theaterFullscreen || isFullscreenActive
+                                    ? 'Exit fullscreen'
+                                    : 'Enter fullscreen'
+                                }
+                                className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg bg-white/10 hover:bg-white/20 transition-colors cursor-pointer"
                               >
-                                <Maximize2 className="w-4 h-4" />
+                                {theaterFullscreen || isFullscreenActive ? (
+                                  <Minimize2 className="w-4 h-4" />
+                                ) : (
+                                  <Maximize2 className="w-4 h-4" />
+                                )}
                               </button>
                             </div>
                           </div>
@@ -2362,15 +3024,67 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                     </>
                   )}
 
-                  {streamMode === 'drive_embed' && (
-                    <iframe
-                      key={`drive-${activeVideo.id}`}
-                      src={getDriveAutoplayPreviewUrl(activeVideo.driveFileId)}
-                      title={activeVideo.title}
-                      className="w-full h-full border-0 bg-black"
-                      allow="autoplay; encrypted-media; fullscreen"
-                      allowFullScreen
-                    />
+                  {streamMode === 'unavailable' && (
+                    isAdmin && adminUnlockAll && adminShowDrivePreview ? (
+                      <iframe
+                        key={`drive-admin-${activeVideo.id}`}
+                        src={getDriveAutoplayPreviewUrl(activeVideo.driveFileId)}
+                        title={activeVideo.title}
+                        className="w-full h-full border-0 bg-black"
+                        allow="autoplay; encrypted-media; fullscreen"
+                        allowFullScreen
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center p-5 sm:p-8 bg-slate-950 text-center">
+                        <div className="max-w-md space-y-3">
+                          <div className="w-11 h-11 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300 flex items-center justify-center mx-auto">
+                            <VideoOff className="w-5 h-5" />
+                          </div>
+                          <h3 className="text-sm font-semibold text-white">
+                            Direct Non-Forwardable Video Stream Unavailable
+                          </h3>
+                          <p className="text-xs text-slate-300 leading-relaxed">
+                            {streamUnavailableMessage ||
+                              'This training video could not be loaded into the secure non-forwardable player.'}
+                          </p>
+                          {isAdmin ? (
+                            <p className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-400/25 rounded-lg px-3 py-2 leading-relaxed">
+                              Admin Tip: Open this file in Google Drive → Share → General access →
+                              set to <strong>Anyone with the link (Viewer)</strong>, then click
+                              Retry Direct Stream.
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-slate-400 leading-relaxed">
+                              Please click Retry below. If this persists, notify your administrator
+                              so they can verify the module video sharing permissions.
+                            </p>
+                          )}
+                          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                streamAutoRetryRef.current = 0;
+                                setStreamRetryNonce((n) => n + 1);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[44px] text-xs font-semibold text-white bg-[#1F6E82] hover:bg-[#195a6b] rounded-lg transition-colors cursor-pointer"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Retry Direct Stream</span>
+                            </button>
+                            {isAdmin && adminUnlockAll && (
+                              <button
+                                type="button"
+                                onClick={() => setAdminShowDrivePreview(true)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] text-xs font-medium text-slate-200 bg-white/10 hover:bg-white/15 border border-white/15 rounded-lg transition-colors cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Open Admin Drive Preview</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )
                   )}
                 </div>
 
@@ -2441,28 +3155,27 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                       <span className="inline-flex items-center gap-1.5 text-slate-700">
                         <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                         <span>
-                          Watch the full video without forwarding to unlock{' '}
-                          {activeVideo.questions.length > 0 ? (
-                            <>
-                              the{' '}
-                              <strong className="text-slate-900">
-                                {activeVideo.questions.length}-question assessment
-                              </strong>
-                            </>
+                          {streamMode === 'unavailable' ? (
+                            'Direct stream is required to verify full watch without forwarding. Click Retry Direct Stream above.'
                           ) : (
-                            'completion'
-                          )}
-                          {streamMode === 'native' && videoDuration > 0 && (
-                            <span className="ml-1.5 font-mono font-semibold text-[#1F6E82] tabular-nums">
-                              ({Math.min(100, Math.round((maxWatchedTime / videoDuration) * 100))}%
-                              watched)
-                            </span>
-                          )}
-                          {streamMode === 'drive_embed' && (
-                            <span className="ml-1.5 font-mono font-semibold text-[#1F6E82] tabular-nums">
-                              ({Math.min(driveEmbedWatchSeconds, DRIVE_EMBED_MIN_WATCH_SECONDS)}s /{' '}
-                              {DRIVE_EMBED_MIN_WATCH_SECONDS}s verified)
-                            </span>
+                            <>
+                              Watch the full video without forwarding to unlock{' '}
+                              {activeVideo.questions.length > 0 ? (
+                                <>
+                                  the{' '}
+                                  <strong className="text-slate-900">
+                                    {activeVideo.questions.length}-question assessment
+                                  </strong>
+                                </>
+                              ) : (
+                                'completion'
+                              )}
+                              {streamMode === 'native' && videoDuration > 1 && (
+                                <span className="ml-1.5 font-mono font-semibold text-[#1F6E82] tabular-nums">
+                                  ({watchedPercent}% watched)
+                                </span>
+                              )}
+                            </>
                           )}
                         </span>
                       </span>
@@ -2499,18 +3212,18 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                           setCompletionModalSource('video');
                           setCompletionModalOpen(true);
                         }}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[44px] text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
                       >
                         <MessageSquareText className="w-3.5 h-3.5 text-[#1F6E82]" />
                         <span>View Notes</span>
                       </button>
                     )}
 
-                    {isActivePassed && nextVideo && !nextVideoLockedByContract && (
+                    {isEffectivePassed && nextVideo && !nextVideoLockedByContract && (
                       <button
                         type="button"
                         onClick={handleAdvanceToNextVideo}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[44px] text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer"
                       >
                         <span>Next Video</span>
                         <ArrowRight className="w-3.5 h-3.5" />
@@ -2539,10 +3252,10 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                         {submittingQuiz
                           ? 'Saving...'
                           : activeVideo.questions.length > 0
-                            ? isActivePassed
+                            ? isEffectivePassed
                               ? 'Open Questionnaire'
                               : 'Finished Watching — Start Questionnaire'
-                            : isActivePassed
+                            : isEffectivePassed
                               ? 'Completed'
                               : 'Finished Watching — Complete Video'}
                       </span>
@@ -2781,31 +3494,50 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
                                   activeVideo.id,
                                   activeCertificateKind,
                                   activeCertificateRoleKey,
+                                  resolvedCertAudience.audienceId,
                                 )}
                               </span>
                             </p>
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
-                          <button
-                            type="button"
-                            disabled={downloadingCert}
-                            onClick={() => void handlePrintActiveCertificate()}
-                            className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer flex-1 sm:flex-none"
-                          >
-                            <span>Print A4</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={downloadingCert}
-                            onClick={() => void handleDownloadActiveCertificate()}
-                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-normal sm:whitespace-nowrap text-center cursor-pointer flex-1 sm:flex-none"
-                          >
-                            <Download className="w-3.5 h-3.5 shrink-0" />
-                            <span>
-                              {downloadingCert ? 'Preparing PDF...' : 'Download Certificate (PDF)'}
-                            </span>
-                          </button>
+                          {requiresPaymentBeforeCertificate && activeCustomAudience ? (
+                            <button
+                              type="button"
+                              disabled={payingAudience}
+                              onClick={() => void handlePayForCustomAudience('certificate')}
+                              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-normal sm:whitespace-nowrap text-center cursor-pointer flex-1 sm:flex-none"
+                            >
+                              <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                {payingAudience
+                                  ? 'Processing Payment...'
+                                  : `Pay ${activeCustomAudience.paymentCurrency} ${activeCustomAudience.paymentAmount.toLocaleString()} & Unlock Certificate`}
+                              </span>
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={downloadingCert}
+                                onClick={() => void handlePrintActiveCertificate()}
+                                className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs font-semibold text-[#0D2C45] bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer flex-1 sm:flex-none"
+                              >
+                                <span>Print A4</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={downloadingCert}
+                                onClick={() => void handleDownloadActiveCertificate()}
+                                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-[#0D2C45] rounded-lg hover:bg-[#143d5e] disabled:opacity-60 transition-colors whitespace-normal sm:whitespace-nowrap text-center cursor-pointer flex-1 sm:flex-none"
+                              >
+                                <Download className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {downloadingCert ? 'Preparing PDF...' : 'Download Certificate (PDF)'}
+                                </span>
+                              </button>
+                            </>
+                          )}
                           {track === 'sales' &&
                             !isAdmin &&
                             !isSalesContractSigned &&
@@ -2975,6 +3707,7 @@ export const TrainingTrackView: React.FC<TrainingTrackViewProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Post-Watch / Post-Quiz Completion Popup Modal */}
       {completionModalOpen && activeVideo && (

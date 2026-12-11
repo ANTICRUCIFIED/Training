@@ -6,6 +6,10 @@ export type OnboardingStage = 'pre_onboarding' | 'post_onboarding';
 export type CompletionPopupTrigger = 'after_quiz_pass' | 'after_video_watch' | 'both';
 export type CertificateTrigger = 'none' | 'preliminary' | 'course_completion';
 
+export type CustomAudiencePaymentMode = 'free' | 'before_course' | 'before_certificate';
+export type CustomAudienceCurrency = 'INR' | 'USD';
+export type AudiencePaymentStatus = 'paid' | 'waived';
+
 export const BLUEPRINT_LIMITS = {
   TITLE_MAX: 200,
   DESCRIPTION_MAX: 1000,
@@ -32,12 +36,21 @@ export const BLUEPRINT_LIMITS = {
   CONTRACT_NOTE_MAX: 500,
   CONTRACT_DEADLINE_MAX: 80,
   CONTRACT_IMAGE_DATA_URL_MAX: 200000,
+  BANK_ACCOUNT_MAX: 40,
+  BANK_IFSC_MAX: 16,
+  PAYPAL_LINK_MAX: 300,
+  GBP_URL_MAX: 500,
+  AUDIENCE_NAME_MAX: 100,
+  AUDIENCE_CERT_TITLE_MAX: 160,
+  AUDIENCE_DESC_MAX: 300,
+  MAX_CUSTOM_AUDIENCES_PER_RECORD: 30,
   BACKUP_SUMMARY_MAX: 240,
   BACKUP_PAYLOAD_MAX: 60000,
   PROCTOR_EVENT_LABEL_MAX: 120,
   PROCTOR_DETAILS_MAX: 300,
   EMAIL_PATTERN: /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/,
   ID_PATTERN: /^[a-zA-Z0-9_\-]+$/,
+  BANK_IFSC_PATTERN: /^[A-Z]{4}0[A-Z0-9]{6}$/,
 } as const;
 
 export interface QuizQuestion {
@@ -53,6 +66,43 @@ export interface PdfResource {
 
 export type TrackOrdersMap = Partial<Record<TrackSegment, number>>;
 
+export interface CustomAudienceRecord {
+  id: string;
+  name: string;
+  certificateTitle: string;
+  description: string;
+  paymentMode: CustomAudiencePaymentMode;
+  paymentAmount: number;
+  paymentCurrency: CustomAudienceCurrency;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface AudiencePaymentRecord {
+  id: string;
+  uid: string;
+  userEmail: string;
+  audienceId: string;
+  paymentMode: CustomAudiencePaymentMode;
+  amount: number;
+  currency: CustomAudienceCurrency;
+  status: AudiencePaymentStatus;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  verificationSignature: string;
+  paidAt: Timestamp | null;
+  updatedBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PortalSettingsRecord {
+  gbpGuideVideoUrl: string;
+  updatedBy: string;
+  updatedAt: Timestamp | null;
+}
+
 export interface TrainingVideo {
   id: string;
   title: string;
@@ -61,6 +111,8 @@ export interface TrainingVideo {
   driveFileId: string;
   segment: Segment;
   audiences: TrackSegment[];
+  customAudienceIds: string[];
+  customAudienceOrders: Record<string, number>;
   trackOrders: TrackOrdersMap;
   onboardingStage: OnboardingStage;
   customEmails: string[];
@@ -84,6 +136,7 @@ export interface TeamAccessRecord {
   operationsAccess: boolean;
   salesAccess: boolean;
   customAccess: boolean;
+  customAudienceIds: string[];
   updatedBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -105,7 +158,12 @@ export interface UserProfileRecord {
   country: string;
   address: string;
   nationalIdNumber: string;
+  nationalIdDocumentDataUrl?: string;
   contactEmail: string;
+  referenceEmail?: string;
+  bankAccountNumber?: string;
+  bankIfscCode?: string;
+  paypalPaymentLink?: string;
   preferredPaymentMethod?: string;
   onboardingProfileCompletedAt: Timestamp | null;
   acceptedLegalAt?: Timestamp | null;
@@ -123,11 +181,18 @@ export interface UserVideoProgress {
   segment: Segment;
   viewCount: number;
   watchSeconds: number;
+  watchedPercent: number;
+  maxWatchedSeconds: number;
+  lastPlaybackSeconds: number;
+  videoDurationSeconds: number;
+  videoFullyWatched: boolean;
   attempts: number;
   bestScore: number;
   lastScore: number;
   passed: boolean;
   completedAt?: Timestamp | null;
+  completedTrack?: TrackSegment | '';
+  completedAudienceId?: string;
   lastAccessedAt: Timestamp | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -158,6 +223,7 @@ export interface AuthAccessState {
   operationsAccess: boolean;
   salesAccess: boolean;
   customAccess: boolean;
+  customAudienceIds: string[];
   hasDirectCustomVideos: boolean;
   hasSalesContractInvite: boolean;
 }
@@ -217,8 +283,15 @@ export interface SalesContractRecord {
   countryName: string;
   address: string;
   nationalIdNumber: string;
+  nationalIdDocumentDataUrl?: string;
+  referenceEmail: string;
+  bankAccountNumber: string;
+  bankIfscCode: string;
+  paypalPaymentLink: string;
   paymentMethod: string;
   gbpBusinessName: string;
+  gbpProfileUrl: string;
+  gbpRegisteredPhone: string;
   profilePhotoDataUrl: string;
   acceptedClauses: string[];
   signatureDataUrl: string;
@@ -238,8 +311,15 @@ export interface SalesContractSubmissionInput {
   countryName: string;
   address: string;
   nationalIdNumber: string;
+  nationalIdDocumentDataUrl: string;
+  referenceEmail?: string;
+  bankAccountNumber?: string;
+  bankIfscCode?: string;
+  paypalPaymentLink?: string;
   paymentMethod: string;
   gbpBusinessName: string;
+  gbpProfileUrl: string;
+  gbpRegisteredPhone: string;
   profilePhotoDataUrl: string;
   acceptedClauses: string[];
   signatureDataUrl: string;
@@ -251,7 +331,12 @@ export interface OnboardingProfileInput {
   country: string;
   address: string;
   nationalIdNumber: string;
+  nationalIdDocumentDataUrl: string;
   contactEmail: string;
+  referenceEmail?: string;
+  bankAccountNumber?: string;
+  bankIfscCode?: string;
+  paypalPaymentLink?: string;
   preferredPaymentMethod?: string;
 }
 
@@ -264,7 +349,10 @@ export type BackupCollectionName =
   | 'admins'
   | 'progress'
   | 'accessRequests'
-  | 'salesContracts';
+  | 'salesContracts'
+  | 'customAudiences'
+  | 'audiencePayments'
+  | 'portalSettings';
 
 export interface BackupSnapshotRecord {
   id: string;

@@ -9,6 +9,7 @@ import {
   FileSignature,
   FileText,
   Film,
+  Layers,
   LogOut,
   Menu,
   RefreshCw,
@@ -47,21 +48,27 @@ import {
   sortTrainingVideosForTrack,
   subscribeAccessRequests,
   subscribeAdminsList,
+  subscribeAllAudiencePayments,
+  subscribeAllCustomAudiences,
   subscribeAllProgress,
   subscribeAllSalesContracts,
   subscribeAllUserProfiles,
   subscribeBackupSnapshots,
+  subscribeCustomAudiencesByIds,
   subscribeEngagementEvents,
   subscribeLoginLogs,
   subscribeMyAccessRequest,
+  subscribeMyAudiencePayments,
   subscribeMySalesContract,
   subscribeMyTeamAccess,
+  subscribePortalSettings,
   subscribeProctoringLogs,
   subscribeTeamAccessList,
   subscribeTrainingVideos,
   subscribeUserProgress,
   syncSignedInUserProfile,
   updateMySalesAccessRequest,
+  videoBelongsToCustomAudience,
 } from './services/firestoreService';
 import {
   sendAdminAlertEmail,
@@ -70,10 +77,13 @@ import {
 import type {
   AccessRequestRecord,
   AdminUserRecord,
+  AudiencePaymentRecord,
   AuthAccessState,
   BackupSnapshotRecord,
+  CustomAudienceRecord,
   EngagementEvent,
   LoginLogRecord,
+  PortalSettingsRecord,
   ProctoringLogRecord,
   SalesContractRecord,
   TeamAccessRecord,
@@ -97,6 +107,7 @@ type AppTab =
   | 'operations'
   | 'sales'
   | 'custom'
+  | `custom_audience:${string}`
   | 'sales-contract'
   | 'admin-videos'
   | 'admin-access'
@@ -197,6 +208,16 @@ function TrainingWorkspace() {
   const [allUserProfiles, setAllUserProfiles] = useState<UserProfileRecord[]>([]);
   const [backupSnapshots, setBackupSnapshots] = useState<BackupSnapshotRecord[]>([]);
   const [proctoringLogs, setProctoringLogs] = useState<ProctoringLogRecord[]>([]);
+  const [customAudiences, setCustomAudiences] = useState<CustomAudienceRecord[]>([]);
+  const [myAudiencePayments, setMyAudiencePayments] = useState<
+    Record<string, AudiencePaymentRecord>
+  >({});
+  const [allAudiencePayments, setAllAudiencePayments] = useState<AudiencePaymentRecord[]>([]);
+  const [portalSettings, setPortalSettings] = useState<PortalSettingsRecord>({
+    gbpGuideVideoUrl: '',
+    updatedBy: '',
+    updatedAt: null,
+  });
 
   // Optional live local disk mirror (auto-updates automatically whenever any Firestore data changes)
   const localBackupHandleRef = useRef<LocalFileHandle | null>(null);
@@ -245,6 +266,7 @@ function TrainingWorkspace() {
           resolved.operationsAccess ||
           resolved.salesAccess ||
           resolved.customAccess ||
+          (resolved.customAudienceIds?.length ?? 0) > 0 ||
           resolved.hasDirectCustomVideos ||
           resolved.hasSalesContractInvite;
 
@@ -335,6 +357,9 @@ function TrainingWorkspace() {
         setAllUserProfiles([]);
         setBackupSnapshots([]);
         setProctoringLogs([]);
+        setCustomAudiences([]);
+        setMyAudiencePayments({});
+        setAllAudiencePayments([]);
         localBackupHandleRef.current = null;
         setLocalBackupFileName(null);
         setLastLocalSyncAt(null);
@@ -353,6 +378,7 @@ function TrainingWorkspace() {
       access.operationsAccess ||
       access.salesAccess ||
       access.customAccess ||
+      (access.customAudienceIds?.length ?? 0) > 0 ||
       access.hasDirectCustomVideos ||
       access.hasSalesContractInvite;
     if (hasAccess) return;
@@ -368,7 +394,10 @@ function TrainingWorkspace() {
     const unsubMyAccess = subscribeMyTeamAccess(user.email, (teamRec) => {
       if (
         teamRec &&
-        (teamRec.salesAccess || teamRec.operationsAccess || teamRec.customAccess)
+        (teamRec.salesAccess ||
+          teamRec.operationsAccess ||
+          teamRec.customAccess ||
+          (teamRec.customAudienceIds?.length ?? 0) > 0)
       ) {
         void loadAccess(user, true);
       }
@@ -395,6 +424,7 @@ function TrainingWorkspace() {
       !access.operationsAccess &&
       !access.salesAccess &&
       !access.customAccess &&
+      (access.customAudienceIds?.length ?? 0) === 0 &&
       !access.hasDirectCustomVideos &&
       !access.hasSalesContractInvite
     ) {
@@ -403,10 +433,14 @@ function TrainingWorkspace() {
 
     const unsubVideos = subscribeTrainingVideos(access, user.email ?? '', setVideos);
     const unsubProgress = subscribeUserProgress(user.uid, setUserProgress);
+    const unsubPortalSettings = subscribePortalSettings(setPortalSettings);
+    const unsubMyPayments = subscribeMyAudiencePayments(user.uid, setMyAudiencePayments);
 
     let unsubMyContract = () => {};
     let unsubMyTeamAccess = () => {};
     let unsubMyAccessReq = () => {};
+    let unsubCustomAudiences = () => {};
+    let unsubAllPayments = () => {};
     let unsubTeam = () => {};
     let unsubAdmins = () => {};
     let unsubRequests = () => {};
@@ -428,6 +462,8 @@ function TrainingWorkspace() {
     }
 
     if (access.isAdmin) {
+      unsubCustomAudiences = subscribeAllCustomAudiences(setCustomAudiences);
+      unsubAllPayments = subscribeAllAudiencePayments(setAllAudiencePayments);
       unsubTeam = subscribeTeamAccessList(setTeamAccessList);
       unsubAdmins = subscribeAdminsList(setAdminsList);
       unsubRequests = subscribeAccessRequests(setAccessRequests);
@@ -438,14 +474,25 @@ function TrainingWorkspace() {
       unsubUserProfiles = subscribeAllUserProfiles(setAllUserProfiles);
       unsubBackups = subscribeBackupSnapshots(setBackupSnapshots);
       unsubProctoringLogs = subscribeProctoringLogs(setProctoringLogs);
+    } else if ((access.customAudienceIds?.length ?? 0) > 0) {
+      unsubCustomAudiences = subscribeCustomAudiencesByIds(
+        access.customAudienceIds ?? [],
+        setCustomAudiences,
+      );
+    } else {
+      setCustomAudiences([]);
     }
 
     return () => {
       unsubVideos();
       unsubProgress();
+      unsubPortalSettings();
+      unsubMyPayments();
       unsubMyContract();
       unsubMyTeamAccess();
       unsubMyAccessReq();
+      unsubCustomAudiences();
+      unsubAllPayments();
       unsubTeam();
       unsubAdmins();
       unsubRequests();
@@ -523,7 +570,12 @@ function TrainingWorkspace() {
 
     const emails = new Set<string>();
     teamAccessList.forEach((m) => {
-      if (m.operationsAccess || m.salesAccess || m.customAccess) {
+      if (
+        m.operationsAccess ||
+        m.salesAccess ||
+        m.customAccess ||
+        (m.customAudienceIds?.length ?? 0) > 0
+      ) {
         const email = normalizeEmail(m.email);
         if (email) emails.add(email);
       }
@@ -543,10 +595,12 @@ function TrainingWorkspace() {
 
     emails.forEach((email) => {
       const teamRec = teamByEmail.get(email) ?? null;
+      const memberAudIds = teamRec?.customAudienceIds ?? [];
       const memberVideos = sortedVideos.filter((v) => {
         if (teamRec?.operationsAccess && v.audiences.includes('operations')) return true;
         if (teamRec?.salesAccess && v.audiences.includes('sales')) return true;
         if (teamRec?.customAccess && v.audiences.includes('custom')) return true;
+        if (memberAudIds.some((audId) => videoBelongsToCustomAudience(v, audId))) return true;
         if (v.customEmails.length > 0 && v.customEmails.includes(email)) return true;
         return progressByKey.has(`${email}::${v.id}`);
       });
@@ -734,6 +788,17 @@ function TrainingWorkspace() {
         icon: UserPlus,
       });
     }
+    const visibleCustomAudiences = access.isAdmin
+      ? customAudiences
+      : customAudiences.filter((aud) => (access.customAudienceIds ?? []).includes(aud.id));
+    for (const aud of visibleCustomAudiences) {
+      items.push({
+        id: `custom_audience:${aud.id}`,
+        label: aud.name,
+        section: 'Training Windows',
+        icon: Layers,
+      });
+    }
     if ((!access.isAdmin && access.salesAccess) || access.hasSalesContractInvite) {
       items.push({
         id: 'sales-contract',
@@ -779,7 +844,7 @@ function TrainingWorkspace() {
     }
 
     return items;
-  }, [access]);
+  }, [access, customAudiences]);
 
   // Keep activeTab valid for user's resolved role
   useEffect(() => {
@@ -1145,6 +1210,7 @@ function TrainingWorkspace() {
     access.operationsAccess ||
     access.salesAccess ||
     access.customAccess ||
+    (access.customAudienceIds?.length ?? 0) > 0 ||
     access.hasDirectCustomVideos ||
     access.hasSalesContractInvite;
 
@@ -1284,6 +1350,9 @@ function TrainingWorkspace() {
     if (access.salesAccess) roleParts.push('Sales');
     if (access.hasSalesContractInvite && !access.salesAccess) roleParts.push('Sales Contractor');
     if (access.customAccess || access.hasDirectCustomVideos) roleParts.push('Custom Audience');
+    if (customAudiences.length > 0) {
+      customAudiences.forEach((aud) => roleParts.push(aud.name));
+    }
   }
   const roleSummary = roleParts.join(' · ') || 'Member';
 
@@ -1662,6 +1731,8 @@ function TrainingWorkspace() {
               teamAccessRecord={myTeamAccess}
               accessRequestRecord={myAccessRequest}
               userProfile={myUserProfile}
+              customAudiences={customAudiences}
+              portalSettings={portalSettings}
             />
           )}
 
@@ -1677,6 +1748,8 @@ function TrainingWorkspace() {
               teamAccessRecord={myTeamAccess}
               accessRequestRecord={myAccessRequest}
               userProfile={myUserProfile}
+              customAudiences={customAudiences}
+              portalSettings={portalSettings}
               onOpenSalesContract={() =>
                 setActiveTab(
                   access.isAdmin && !access.hasSalesContractInvite
@@ -1697,8 +1770,33 @@ function TrainingWorkspace() {
               teamAccessRecord={myTeamAccess}
               accessRequestRecord={myAccessRequest}
               userProfile={myUserProfile}
+              customAudiences={customAudiences}
+              portalSettings={portalSettings}
             />
           )}
+
+          {activeTab.startsWith('custom_audience:') && (() => {
+            const targetAudId = activeTab.slice('custom_audience:'.length);
+            const activeAud = customAudiences.find((a) => a.id === targetAudId) ?? null;
+            if (!activeAud) return null;
+            return (
+              <TrainingTrackView
+                key={activeAud.id}
+                track="custom"
+                activeCustomAudience={activeAud}
+                customAudiences={customAudiences}
+                audiencePayment={myAudiencePayments[activeAud.id] ?? null}
+                portalSettings={portalSettings}
+                videos={videos}
+                progressMap={userProgress}
+                user={user}
+                isAdmin={access.isAdmin}
+                teamAccessRecord={myTeamAccess}
+                accessRequestRecord={myAccessRequest}
+                userProfile={myUserProfile}
+              />
+            );
+          })()}
 
           {activeTab === 'sales-contract' && (
             <SalesContractForm
@@ -1707,7 +1805,10 @@ function TrainingWorkspace() {
               userProfile={myUserProfile}
               salesPostOnboardingVideos={sortTrainingVideosForTrack(
                 videos.filter(
-                  (v) => v.audiences.includes('sales') && v.onboardingStage === 'post_onboarding',
+                  (v) =>
+                    v.audiences.includes('sales') &&
+                    v.onboardingStage === 'post_onboarding' &&
+                    !userProgress[v.id]?.passed,
                 ),
                 'sales',
               )}
@@ -1720,6 +1821,7 @@ function TrainingWorkspace() {
               videos={videos}
               teamAccessList={teamAccessList}
               salesContracts={allSalesContracts}
+              customAudiences={customAudiences}
               adminUid={user.uid}
             />
           )}
@@ -1731,6 +1833,11 @@ function TrainingWorkspace() {
               adminsList={adminsList}
               accessRequests={accessRequests}
               adminUid={user.uid}
+              adminEmail={user.email ?? ''}
+              customAudiences={customAudiences}
+              allAudiencePayments={allAudiencePayments}
+              portalSettings={portalSettings}
+              allUserProfiles={allUserProfiles}
               overdueDefaultersByEmail={overdueDefaultersByEmail}
             />
           )}
@@ -1741,6 +1848,7 @@ function TrainingWorkspace() {
               userProfiles={allUserProfiles}
               teamAccessList={teamAccessList}
               adminsList={adminsList}
+              customAudiences={customAudiences}
               adminEmail={user.email ?? ''}
               adminUid={user.uid}
               isBootstrapAdmin={access.isBootstrapAdmin}
@@ -1758,6 +1866,8 @@ function TrainingWorkspace() {
               userProfiles={allUserProfiles}
               accessRequests={accessRequests}
               salesContracts={allSalesContracts}
+              customAudiences={customAudiences}
+              allAudiencePayments={allAudiencePayments}
             />
           )}
 

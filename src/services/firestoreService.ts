@@ -29,6 +29,8 @@ import {
   type AccessRequestRecord,
   type AccessRequestStatus,
   type AdminUserRecord,
+  type AudiencePaymentRecord,
+  type AudiencePaymentStatus,
   type AuthAccessState,
   type BackupAction,
   type BackupCollectionName,
@@ -38,6 +40,9 @@ import {
   type CompletionPopupTrigger,
   type ContractCountryType,
   type CrmAccessMode,
+  type CustomAudienceCurrency,
+  type CustomAudiencePaymentMode,
+  type CustomAudienceRecord,
   type EngagementEvent,
   type LoginAccessRole,
   type LoginLogRecord,
@@ -45,6 +50,7 @@ import {
   type OnboardingProfileInput,
   type OnboardingStage,
   type PdfResource,
+  type PortalSettingsRecord,
   type ProctoringCameraStatus,
   type ProctoringEventType,
   type ProctoringLogRecord,
@@ -61,6 +67,15 @@ import {
   type UserVideoProgress,
 } from '../types';
 import { hashEmailSha256 } from '../utils/contractTerms';
+import {
+  formatStructuredPayoutSummary,
+  isCountryIndia,
+  isValidBankAccountNumber,
+  isValidGbpProfileUrl,
+  isValidIfscCode,
+  isValidPayPalPaymentLink,
+  normalizeIfscCode,
+} from '../utils/payoutAndGbp';
 
 function sanitizeForBackup(value: unknown, depth = 0): unknown {
   if (depth > 8) return '[max_depth]';
@@ -184,10 +199,14 @@ export function deriveAudiencesFromLegacy(segment: Segment): TrackSegment[] {
   return [];
 }
 
-export function deriveLegacySegment(audiences: TrackSegment[], customEmails: string[]): Segment {
+export function deriveLegacySegment(
+  audiences: TrackSegment[],
+  customEmails: string[],
+  customAudienceIds: string[] = [],
+): Segment {
   const hasOps = audiences.includes('operations');
   const hasSales = audiences.includes('sales');
-  const hasCustom = audiences.includes('custom');
+  const hasCustom = audiences.includes('custom') || customAudienceIds.length > 0;
   if (hasOps && hasSales) return 'both';
   if (hasOps) return 'operations';
   if (hasSales) return 'sales';
@@ -198,6 +217,38 @@ export function deriveLegacySegment(audiences: TrackSegment[], customEmails: str
 
 export function videoUsesCustomTrack(video: TrainingVideo): boolean {
   return video.audiences.includes('custom') || video.customEmails.length > 0;
+}
+
+export function videoBelongsToCustomAudience(
+  video: TrainingVideo,
+  audienceId: string,
+): boolean {
+  return Boolean(audienceId && Array.isArray(video.customAudienceIds) && video.customAudienceIds.includes(audienceId));
+}
+
+export function getVideoOrderForCustomAudience(
+  video: TrainingVideo,
+  audienceId: string,
+): number {
+  const specific = video.customAudienceOrders?.[audienceId];
+  return typeof specific === 'number' && Number.isFinite(specific) ? specific : video.orderIndex;
+}
+
+export function sortTrainingVideosForCustomAudience(
+  items: TrainingVideo[],
+  audienceId: string,
+): TrainingVideo[] {
+  return [...items].sort((a, b) => {
+    const aStageRank = a.onboardingStage === 'post_onboarding' ? 1 : 0;
+    const bStageRank = b.onboardingStage === 'post_onboarding' ? 1 : 0;
+    if (aStageRank !== bStageRank) return aStageRank - bStageRank;
+    const aOrd = getVideoOrderForCustomAudience(a, audienceId);
+    const bOrd = getVideoOrderForCustomAudience(b, audienceId);
+    if (aOrd !== bOrd) return aOrd - bOrd;
+    const aSec = a.createdAt?.seconds ?? 0;
+    const bSec = b.createdAt?.seconds ?? 0;
+    return aSec - bSec;
+  });
 }
 
 export function videoBelongsToTrack(
@@ -253,6 +304,7 @@ export function sortTrainingVideosForTrack(
 
 export interface OrderClash {
   track: TrackSegment;
+  customAudienceId?: string;
   trackLabel: string;
   orderNumber: number;
   existingVideoId: string;
@@ -266,8 +318,11 @@ export function findOrderClashes(
     audiences: TrackSegment[];
     customEmails: string[];
     trackOrders: TrackOrdersMap;
+    customAudienceIds?: string[];
+    customAudienceOrders?: Record<string, number>;
   },
   excludeVideoId?: string | null,
+  customAudiencesList: CustomAudienceRecord[] = [],
 ): OrderClash[] {
   const clashes: OrderClash[] = [];
   const activeTracks: Array<{ track: TrackSegment; label: string }> = [];
@@ -306,6 +361,32 @@ export function findOrderClashes(
     }
   }
 
+  // Also check Named Custom Audiences
+  const candidateAudienceIds = candidate.customAudienceIds ?? [];
+  const candidateAudienceOrders = candidate.customAudienceOrders ?? {};
+  for (const audienceId of candidateAudienceIds) {
+    const targetOrder = candidateAudienceOrders[audienceId];
+    if (typeof targetOrder !== 'number' || !Number.isFinite(targetOrder)) continue;
+    const audienceObj = customAudiencesList.find((a) => a.id === audienceId);
+    const label = audienceObj ? audienceObj.name : `Custom Audience (${audienceId})`;
+
+    for (const v of existingVideos) {
+      if (excludeVideoId && v.id === excludeVideoId) continue;
+      if (v.onboardingStage !== candidate.onboardingStage) continue;
+      if (!videoBelongsToCustomAudience(v, audienceId)) continue;
+      if (getVideoOrderForCustomAudience(v, audienceId) === targetOrder) {
+        clashes.push({
+          track: 'custom',
+          customAudienceId: audienceId,
+          trackLabel: label,
+          orderNumber: targetOrder,
+          existingVideoId: v.id,
+          existingVideoTitle: v.title,
+        });
+      }
+    }
+  }
+
   return clashes;
 }
 
@@ -325,6 +406,26 @@ function mapVideoDoc(d: QueryDocumentSnapshot): TrainingVideo {
   const customEmails = Array.isArray(data.customEmails)
     ? data.customEmails.map((e: unknown) => normalizeEmail(String(e))).filter(Boolean)
     : [];
+
+  const customAudienceIds = Array.isArray(data.customAudienceIds)
+    ? data.customAudienceIds
+        .map((id: unknown) => String(id ?? '').trim())
+        .filter((id: string) => id.length > 0 && BLUEPRINT_LIMITS.ID_PATTERN.test(id))
+    : [];
+
+  const rawCustomAudienceOrders =
+    data.customAudienceOrders && typeof data.customAudienceOrders === 'object'
+      ? (data.customAudienceOrders as Record<string, unknown>)
+      : {};
+  const customAudienceOrders: Record<string, number> = {};
+  for (const audId of customAudienceIds) {
+    const val = rawCustomAudienceOrders[audId];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      customAudienceOrders[audId] = Number(val);
+    } else {
+      customAudienceOrders[audId] = rawOrder;
+    }
+  }
 
   const rawTrackOrders =
     data.trackOrders && typeof data.trackOrders === 'object'
@@ -367,6 +468,8 @@ function mapVideoDoc(d: QueryDocumentSnapshot): TrainingVideo {
     driveFileId: String(data.driveFileId ?? ''),
     segment,
     audiences: rawAudiences,
+    customAudienceIds,
+    customAudienceOrders,
     trackOrders,
     onboardingStage: stage,
     customEmails,
@@ -399,7 +502,12 @@ function mapUserProfileData(
     country: String(data.country ?? ''),
     address: String(data.address ?? ''),
     nationalIdNumber: String(data.nationalIdNumber ?? ''),
+    nationalIdDocumentDataUrl: String(data.nationalIdDocumentDataUrl ?? ''),
     contactEmail: normalizeEmail(String(data.contactEmail ?? data.email ?? '')),
+    referenceEmail: data.referenceEmail ? normalizeEmail(String(data.referenceEmail)) : '',
+    bankAccountNumber: String(data.bankAccountNumber ?? ''),
+    bankIfscCode: String(data.bankIfscCode ?? ''),
+    paypalPaymentLink: String(data.paypalPaymentLink ?? ''),
     preferredPaymentMethod: String(data.preferredPaymentMethod ?? ''),
     onboardingProfileCompletedAt:
       (data.onboardingProfileCompletedAt as UserProfileRecord['onboardingProfileCompletedAt']) ??
@@ -532,7 +640,12 @@ export async function syncSignedInUserProfile(
           country: '',
           address: '',
           nationalIdNumber: '',
+          nationalIdDocumentDataUrl: '',
           contactEmail: email,
+          referenceEmail: '',
+          bankAccountNumber: '',
+          bankIfscCode: '',
+          paypalPaymentLink: '',
           preferredPaymentMethod: '',
           onboardingProfileCompletedAt: null,
           acceptedLegalAt: null,
@@ -561,10 +674,24 @@ export async function saveOnboardingProfile(
   const nationalIdNumber = input.nationalIdNumber
     .trim()
     .slice(0, BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX);
-  const contactEmail = normalizeEmail(input.contactEmail);
-  const preferredPaymentMethod = (input.preferredPaymentMethod ?? 'PayPal')
+  const nationalIdDocumentDataUrl = (input.nationalIdDocumentDataUrl ?? '')
     .trim()
-    .slice(0, BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX);
+    .slice(0, BLUEPRINT_LIMITS.CONTRACT_IMAGE_DATA_URL_MAX);
+  const contactEmail = normalizeEmail(input.contactEmail);
+  const rawReferenceEmail = (input.referenceEmail ?? '').trim();
+  const referenceEmail = rawReferenceEmail ? normalizeEmail(rawReferenceEmail) : '';
+
+  const india = isCountryIndia(country);
+  let bankAccountNumber = (input.bankAccountNumber ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.BANK_ACCOUNT_MAX);
+  let bankIfscCode = normalizeIfscCode(input.bankIfscCode ?? '').slice(
+    0,
+    BLUEPRINT_LIMITS.BANK_IFSC_MAX,
+  );
+  let paypalPaymentLink = (input.paypalPaymentLink ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.PAYPAL_LINK_MAX);
 
   if (legalName.length < 2) {
     throw new Error('Please enter your full name as per your National ID proof.');
@@ -578,12 +705,58 @@ export async function saveOnboardingProfile(
   if (nationalIdNumber.length < 4) {
     throw new Error('Please enter your National ID Number (as per government ID proof).');
   }
+  if (
+    nationalIdDocumentDataUrl.length < 30 ||
+    !/^data:image\/(png|jpeg|jpg|webp);base64,/.test(nationalIdDocumentDataUrl)
+  ) {
+    throw new Error('Please upload a clear photo/scan of your National ID proof (mandatory).');
+  }
   if (address.length < 8) {
     throw new Error('Please enter your complete address as per your National ID proof.');
   }
   if (!isValidEmail(contactEmail)) {
     throw new Error('Please enter a valid email address.');
   }
+  if (referenceEmail && !isValidEmail(referenceEmail)) {
+    throw new Error('Please enter a valid Reference Email ID, or leave it blank.');
+  }
+
+  // Payout details are optional on first login (can be skipped until contract signing),
+  // but if partially entered, enforce valid complete format for the selected country.
+  if (india) {
+    paypalPaymentLink = '';
+    if (bankAccountNumber || bankIfscCode) {
+      if (!isValidBankAccountNumber(bankAccountNumber)) {
+        throw new Error(
+          'Please enter a valid Indian Bank Account Number (6–34 digits), or leave both Bank fields blank to skip until contract signing.',
+        );
+      }
+      if (!isValidIfscCode(bankIfscCode)) {
+        throw new Error(
+          'Please enter a valid 11-character Indian IFSC Code (e.g. HDFC0001234), or leave both Bank fields blank to skip until contract signing.',
+        );
+      }
+    }
+  } else {
+    bankAccountNumber = '';
+    bankIfscCode = '';
+    if (paypalPaymentLink && !isValidPayPalPaymentLink(paypalPaymentLink)) {
+      throw new Error(
+        'Please enter a valid PayPal payment link starting with https://paypal.me/ or https://www.paypal.com/, or leave it blank to skip until contract signing.',
+      );
+    }
+  }
+
+  const structuredSummary = formatStructuredPayoutSummary({
+    countryType: india ? 'india' : 'international',
+    bankAccountNumber,
+    bankIfscCode,
+    paypalPaymentLink,
+  });
+  const preferredPaymentMethod = (
+    structuredSummary ||
+    (input.preferredPaymentMethod ?? '').trim()
+  ).slice(0, BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX);
 
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
@@ -594,7 +767,12 @@ export async function saveOnboardingProfile(
       country,
       address,
       nationalIdNumber,
+      nationalIdDocumentDataUrl,
       contactEmail,
+      referenceEmail,
+      bankAccountNumber,
+      bankIfscCode,
+      paypalPaymentLink,
       preferredPaymentMethod,
       onboardingProfileCompletedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -613,7 +791,12 @@ export async function saveOnboardingProfile(
         country,
         address,
         nationalIdNumber,
+        hasNationalIdDocument: nationalIdDocumentDataUrl.length >= 30,
         contactEmail,
+        referenceEmail,
+        bankAccountNumber,
+        bankIfscCode,
+        paypalPaymentLink,
         preferredPaymentMethod,
         onboardingProfileCompletedAtIso: new Date().toISOString(),
       },
@@ -634,7 +817,12 @@ export async function saveOnboardingProfile(
       country,
       address,
       nationalIdNumber,
+      nationalIdDocumentDataUrl,
       contactEmail,
+      referenceEmail,
+      bankAccountNumber,
+      bankIfscCode,
+      paypalPaymentLink,
       preferredPaymentMethod,
       onboardingProfileCompletedAt: null,
       acceptedLegalAt: null,
@@ -708,6 +896,7 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
       operationsAccess: false,
       salesAccess: false,
       customAccess: false,
+      customAudienceIds: [],
       hasDirectCustomVideos: false,
       hasSalesContractInvite: false,
     };
@@ -729,6 +918,7 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
   let operationsAccess = false;
   let salesAccess = false;
   let customAccess = false;
+  let customAudienceIds: string[] = [];
   const accessPath = `teamAccess/${email}`;
   try {
     const accessSnap = await getDoc(doc(db, 'teamAccess', email));
@@ -737,6 +927,11 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
       operationsAccess = Boolean(data.operationsAccess);
       salesAccess = Boolean(data.salesAccess);
       customAccess = Boolean(data.customAccess);
+      customAudienceIds = Array.isArray(data.customAudienceIds)
+        ? data.customAudienceIds
+            .map((id) => String(id ?? '').trim())
+            .filter((id) => id.length > 0 && BLUEPRINT_LIMITS.ID_PATTERN.test(id))
+        : [];
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, accessPath);
@@ -776,6 +971,7 @@ export async function resolveUserAccess(user: User): Promise<AuthAccessState> {
     operationsAccess,
     salesAccess,
     customAccess,
+    customAudienceIds,
     hasDirectCustomVideos,
     hasSalesContractInvite,
   };
@@ -863,7 +1059,31 @@ export function subscribeTrainingVideos(
     );
   }
 
-  // 3. Direct email-targeted custom videos
+  // 3. Named custom audiences (chunked by 10 for Firestore array-contains-any limit)
+  const customAudienceIds = access.customAudienceIds ?? [];
+  for (let i = 0; i < customAudienceIds.length; i += 10) {
+    const chunk = customAudienceIds.slice(i, i + 10);
+    if (chunk.length === 0) continue;
+    const namedAudQuery = query(
+      colRef,
+      where('customAudienceIds', 'array-contains-any', chunk),
+      limit(250),
+    );
+    unsubs.push(
+      onSnapshot(
+        namedAudQuery,
+        (snapshot) => {
+          buckets.set(`custom_aud_${i}`, snapshot.docs.map(mapVideoDoc));
+          emitMerged();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'videos');
+        },
+      ),
+    );
+  }
+
+  // 4. Direct email-targeted custom videos
   if (normEmail) {
     const directQuery = query(colRef, where('customEmails', 'array-contains', normEmail), limit(250));
     unsubs.push(
@@ -890,6 +1110,50 @@ export function subscribeTrainingVideos(
   };
 }
 
+function mapProgressDoc(d: QueryDocumentSnapshot): UserVideoProgress {
+  const data = d.data();
+  const passed = Boolean(data.passed);
+  const rawWatchedPercent = Number(data.watchedPercent ?? (passed ? 100 : 0));
+  const watchedPercent = Number.isFinite(rawWatchedPercent)
+    ? Math.max(0, Math.min(100, Math.round(rawWatchedPercent)))
+    : passed
+      ? 100
+      : 0;
+  const rawCompletedTrack = String(data.completedTrack ?? '');
+  const completedTrack: TrackSegment | '' =
+    rawCompletedTrack === 'sales' ||
+    rawCompletedTrack === 'operations' ||
+    rawCompletedTrack === 'custom'
+      ? rawCompletedTrack
+      : '';
+
+  return {
+    id: d.id,
+    uid: String(data.uid ?? ''),
+    userEmail: String(data.userEmail ?? ''),
+    userName: String(data.userName ?? ''),
+    videoId: String(data.videoId ?? ''),
+    segment: (data.segment as Segment) ?? 'operations',
+    viewCount: Number(data.viewCount ?? 0),
+    watchSeconds: Number(data.watchSeconds ?? 0),
+    watchedPercent,
+    maxWatchedSeconds: Number(data.maxWatchedSeconds ?? 0),
+    lastPlaybackSeconds: Number(data.lastPlaybackSeconds ?? 0),
+    videoDurationSeconds: Number(data.videoDurationSeconds ?? 0),
+    videoFullyWatched: Boolean(data.videoFullyWatched) || watchedPercent >= 100 || passed,
+    attempts: Number(data.attempts ?? 0),
+    bestScore: Number(data.bestScore ?? 0),
+    lastScore: Number(data.lastScore ?? 0),
+    passed,
+    completedAt: data.completedAt ?? null,
+    completedTrack,
+    completedAudienceId: String(data.completedAudienceId ?? ''),
+    lastAccessedAt: data.lastAccessedAt ?? null,
+    createdAt: data.createdAt ?? null,
+    updatedAt: data.updatedAt ?? null,
+  };
+}
+
 export function subscribeUserProgress(
   uid: string,
   onData: (progressMap: Record<string, UserVideoProgress>) => void,
@@ -900,25 +1164,7 @@ export function subscribeUserProgress(
     (snapshot) => {
       const map: Record<string, UserVideoProgress> = {};
       snapshot.docs.forEach((d) => {
-        const data = d.data();
-        const rec: UserVideoProgress = {
-          id: d.id,
-          uid: String(data.uid ?? ''),
-          userEmail: String(data.userEmail ?? ''),
-          userName: String(data.userName ?? ''),
-          videoId: String(data.videoId ?? ''),
-          segment: (data.segment as Segment) ?? 'operations',
-          viewCount: Number(data.viewCount ?? 0),
-          watchSeconds: Number(data.watchSeconds ?? 0),
-          attempts: Number(data.attempts ?? 0),
-          bestScore: Number(data.bestScore ?? 0),
-          lastScore: Number(data.lastScore ?? 0),
-          passed: Boolean(data.passed),
-          completedAt: data.completedAt ?? null,
-          lastAccessedAt: data.lastAccessedAt ?? null,
-          createdAt: data.createdAt ?? null,
-          updatedAt: data.updatedAt ?? null,
-        };
+        const rec = mapProgressDoc(d);
         map[rec.videoId] = rec;
       });
       onData(map);
@@ -944,6 +1190,9 @@ export function subscribeTeamAccessList(
           operationsAccess: Boolean(data.operationsAccess),
           salesAccess: Boolean(data.salesAccess),
           customAccess: Boolean(data.customAccess),
+          customAudienceIds: Array.isArray(data.customAudienceIds)
+            ? data.customAudienceIds.map((id: unknown) => String(id ?? '').trim()).filter(Boolean)
+            : [],
           updatedBy: String(data.updatedBy ?? ''),
           createdAt: data.createdAt ?? null,
           updatedAt: data.updatedAt ?? null,
@@ -989,27 +1238,7 @@ export function subscribeAllProgress(
   return onSnapshot(
     q,
     (snapshot) => {
-      const list: UserVideoProgress[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          uid: String(data.uid ?? ''),
-          userEmail: String(data.userEmail ?? ''),
-          userName: String(data.userName ?? ''),
-          videoId: String(data.videoId ?? ''),
-          segment: (data.segment as Segment) ?? 'operations',
-          viewCount: Number(data.viewCount ?? 0),
-          watchSeconds: Number(data.watchSeconds ?? 0),
-          attempts: Number(data.attempts ?? 0),
-          bestScore: Number(data.bestScore ?? 0),
-          lastScore: Number(data.lastScore ?? 0),
-          passed: Boolean(data.passed),
-          completedAt: data.completedAt ?? null,
-          lastAccessedAt: data.lastAccessedAt ?? null,
-          createdAt: data.createdAt ?? null,
-          updatedAt: data.updatedAt ?? null,
-        };
-      });
+      const list: UserVideoProgress[] = snapshot.docs.map(mapProgressDoc);
       onData(list);
     },
     (error) => {
@@ -1144,7 +1373,11 @@ export async function revokeTeamAccessEmail(
     const nextOps = team === 'operations' ? false : Boolean(current.operationsAccess);
     const nextSales = team === 'sales' ? false : Boolean(current.salesAccess);
     const nextCustom = team === 'custom' ? false : Boolean(current.customAccess);
-    const deletedCompletely = !nextOps && !nextSales && !nextCustom;
+    const existingNamedAudiences = Array.isArray(current.customAudienceIds)
+      ? current.customAudienceIds.filter(Boolean)
+      : [];
+    const deletedCompletely =
+      !nextOps && !nextSales && !nextCustom && existingNamedAudiences.length === 0;
 
     if (deletedCompletely) {
       await deleteDoc(ref);
@@ -1265,6 +1498,8 @@ export interface SaveVideoInput {
   driveUrl: string;
   driveFileId: string;
   audiences: TrackSegment[];
+  customAudienceIds?: string[];
+  customAudienceOrders?: Record<string, number>;
   trackOrders: TrackOrdersMap;
   onboardingStage: OnboardingStage;
   customEmails: string[];
@@ -1305,6 +1540,34 @@ function sanitizeCustomEmails(emails: string[]): string[] {
   return valid;
 }
 
+function sanitizeCustomAudienceIds(ids: string[] | undefined): string[] {
+  if (!Array.isArray(ids)) return [];
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const raw of ids) {
+    const id = String(raw ?? '').trim();
+    if (id && BLUEPRINT_LIMITS.ID_PATTERN.test(id) && !seen.has(id)) {
+      seen.add(id);
+      valid.push(id);
+      if (valid.length >= BLUEPRINT_LIMITS.MAX_CUSTOM_AUDIENCES_PER_RECORD) break;
+    }
+  }
+  return valid;
+}
+
+function sanitizeCustomAudienceOrders(
+  rawOrders: Record<string, number> | undefined,
+  cleanCustomAudienceIds: string[],
+): Record<string, number> {
+  const clean: Record<string, number> = {};
+  const clampOrder = (val: unknown) =>
+    Math.max(0, Math.min(10000, Math.trunc(Number(val) || 1)));
+  for (const id of cleanCustomAudienceIds) {
+    clean[id] = clampOrder(rawOrders?.[id]);
+  }
+  return clean;
+}
+
 function sanitizeAudiences(audiences: TrackSegment[]): TrackSegment[] {
   const allowed: TrackSegment[] = [];
   for (const t of ['operations', 'sales', 'custom'] as const) {
@@ -1317,6 +1580,7 @@ function sanitizeTrackOrders(
   trackOrders: TrackOrdersMap,
   audiences: TrackSegment[],
   customEmails: string[],
+  customAudienceOrders: Record<string, number> = {},
 ): { cleanTrackOrders: TrackOrdersMap; fallbackOrderIndex: number } {
   const cleanTrackOrders: TrackOrdersMap = {};
   const values: number[] = [];
@@ -1339,6 +1603,11 @@ function sanitizeTrackOrders(
     cleanTrackOrders.custom = ord;
     values.push(ord);
   }
+  Object.values(customAudienceOrders).forEach((ord) => {
+    if (typeof ord === 'number' && Number.isFinite(ord)) {
+      values.push(ord);
+    }
+  });
 
   return {
     cleanTrackOrders,
@@ -1365,17 +1634,27 @@ export async function shiftConflictingVideosDown(
   clashes: OrderClash[],
   excludeVideoId?: string | null,
 ): Promise<void> {
-  // Unique tracks that had clashes + lowest clashing order per track
+  // Unique tracks & named custom audiences that had clashes + lowest clashing order per bucket
   const trackMinClash = new Map<TrackSegment, number>();
+  const audienceMinClash = new Map<string, number>();
   clashes.forEach((c) => {
-    const prev = trackMinClash.get(c.track);
-    if (prev === undefined || c.orderNumber < prev) {
-      trackMinClash.set(c.track, c.orderNumber);
+    if (c.customAudienceId) {
+      const prev = audienceMinClash.get(c.customAudienceId);
+      if (prev === undefined || c.orderNumber < prev) {
+        audienceMinClash.set(c.customAudienceId, c.orderNumber);
+      }
+    } else {
+      const prev = trackMinClash.get(c.track);
+      if (prev === undefined || c.orderNumber < prev) {
+        trackMinClash.set(c.track, c.orderNumber);
+      }
     }
   });
 
-  // Accumulate per-video updates so a video belonging to two clashing tracks is updated once
-  const updates = new Map<string, { trackOrders: TrackOrdersMap; orderIndex: number }>();
+  const updates = new Map<
+    string,
+    { trackOrders: TrackOrdersMap; customAudienceOrders: Record<string, number>; orderIndex: number }
+  >();
 
   existingVideos.forEach((v) => {
     if (excludeVideoId && v.id === excludeVideoId) return;
@@ -1383,6 +1662,7 @@ export async function shiftConflictingVideosDown(
 
     let changed = false;
     const nextOrders: TrackOrdersMap = { ...v.trackOrders };
+    const nextCustomOrders: Record<string, number> = { ...(v.customAudienceOrders ?? {}) };
 
     trackMinClash.forEach((minOrder, track) => {
       const inTrack = track === 'custom' ? videoUsesCustomTrack(v) : v.audiences.includes(track);
@@ -1394,12 +1674,23 @@ export async function shiftConflictingVideosDown(
       }
     });
 
+    audienceMinClash.forEach((minOrder, audienceId) => {
+      if (!videoBelongsToCustomAudience(v, audienceId)) return;
+      const curOrder = getVideoOrderForCustomAudience(v, audienceId);
+      if (curOrder >= minOrder) {
+        nextCustomOrders[audienceId] = Math.min(10000, curOrder + 1);
+        changed = true;
+      }
+    });
+
     if (changed) {
-      const nums = Object.values(nextOrders).filter(
-        (n): n is number => typeof n === 'number' && Number.isFinite(n),
-      );
+      const nums = [
+        ...Object.values(nextOrders),
+        ...Object.values(nextCustomOrders),
+      ].filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
       updates.set(v.id, {
         trackOrders: nextOrders,
+        customAudienceOrders: nextCustomOrders,
         orderIndex: nums.length > 0 ? Math.min(...nums) : v.orderIndex + 1,
       });
     }
@@ -1410,6 +1701,7 @@ export async function shiftConflictingVideosDown(
     try {
       await updateDoc(doc(db, 'videos', videoId), {
         trackOrders: patch.trackOrders,
+        customAudienceOrders: patch.customAudienceOrders,
         orderIndex: patch.orderIndex,
         updatedAt: serverTimestamp(),
       });
@@ -1424,9 +1716,15 @@ export async function shiftConflictingVideosDown(
           ? {
               ...existingVid,
               trackOrders: patch.trackOrders,
+              customAudienceOrders: patch.customAudienceOrders,
               orderIndex: patch.orderIndex,
             }
-          : { id: videoId, trackOrders: patch.trackOrders, orderIndex: patch.orderIndex },
+          : {
+              id: videoId,
+              trackOrders: patch.trackOrders,
+              customAudienceOrders: patch.customAudienceOrders,
+              orderIndex: patch.orderIndex,
+            },
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1442,11 +1740,17 @@ export async function createTrainingVideo(
   const path = `videos/${videoId}`;
   const cleanAudiences = sanitizeAudiences(input.audiences);
   const cleanCustomEmails = sanitizeCustomEmails(input.customEmails);
-  const segment = deriveLegacySegment(cleanAudiences, cleanCustomEmails);
+  const cleanCustomAudienceIds = sanitizeCustomAudienceIds(input.customAudienceIds);
+  const cleanCustomAudienceOrders = sanitizeCustomAudienceOrders(
+    input.customAudienceOrders,
+    cleanCustomAudienceIds,
+  );
+  const segment = deriveLegacySegment(cleanAudiences, cleanCustomEmails, cleanCustomAudienceIds);
   const { cleanTrackOrders, fallbackOrderIndex } = sanitizeTrackOrders(
     input.trackOrders,
     cleanAudiences,
     cleanCustomEmails,
+    cleanCustomAudienceOrders,
   );
   const cleanPdfs = sanitizePdfResources(input.pdfResources);
   const safeTitle = input.title.trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
@@ -1477,6 +1781,8 @@ export async function createTrainingVideo(
       driveFileId: safeDriveFileId,
       segment,
       audiences: cleanAudiences,
+      customAudienceIds: cleanCustomAudienceIds,
+      customAudienceOrders: cleanCustomAudienceOrders,
       trackOrders: cleanTrackOrders,
       onboardingStage: input.onboardingStage,
       customEmails: cleanCustomEmails,
@@ -1507,6 +1813,8 @@ export async function createTrainingVideo(
         driveFileId: safeDriveFileId,
         segment,
         audiences: cleanAudiences,
+        customAudienceIds: cleanCustomAudienceIds,
+        customAudienceOrders: cleanCustomAudienceOrders,
         trackOrders: cleanTrackOrders,
         onboardingStage: input.onboardingStage,
         customEmails: cleanCustomEmails,
@@ -1535,11 +1843,17 @@ export async function updateTrainingVideo(
   const path = `videos/${videoId}`;
   const cleanAudiences = sanitizeAudiences(input.audiences);
   const cleanCustomEmails = sanitizeCustomEmails(input.customEmails);
-  const segment = deriveLegacySegment(cleanAudiences, cleanCustomEmails);
+  const cleanCustomAudienceIds = sanitizeCustomAudienceIds(input.customAudienceIds);
+  const cleanCustomAudienceOrders = sanitizeCustomAudienceOrders(
+    input.customAudienceOrders,
+    cleanCustomAudienceIds,
+  );
+  const segment = deriveLegacySegment(cleanAudiences, cleanCustomEmails, cleanCustomAudienceIds);
   const { cleanTrackOrders, fallbackOrderIndex } = sanitizeTrackOrders(
     input.trackOrders,
     cleanAudiences,
     cleanCustomEmails,
+    cleanCustomAudienceOrders,
   );
   const cleanPdfs = sanitizePdfResources(input.pdfResources);
   const safeTitle = input.title.trim().slice(0, BLUEPRINT_LIMITS.TITLE_MAX);
@@ -1570,6 +1884,8 @@ export async function updateTrainingVideo(
       driveFileId: safeDriveFileId,
       segment,
       audiences: cleanAudiences,
+      customAudienceIds: cleanCustomAudienceIds,
+      customAudienceOrders: cleanCustomAudienceOrders,
       trackOrders: cleanTrackOrders,
       onboardingStage: input.onboardingStage,
       customEmails: cleanCustomEmails,
@@ -1598,6 +1914,8 @@ export async function updateTrainingVideo(
         driveFileId: safeDriveFileId,
         segment,
         audiences: cleanAudiences,
+        customAudienceIds: cleanCustomAudienceIds,
+        customAudienceOrders: cleanCustomAudienceOrders,
         trackOrders: cleanTrackOrders,
         onboardingStage: input.onboardingStage,
         customEmails: cleanCustomEmails,
@@ -1690,6 +2008,11 @@ export async function recordVideoOpen(user: User, video: TrainingVideo): Promise
           segment: safeSegment,
           viewCount: 1,
           watchSeconds: 0,
+          watchedPercent: 0,
+          maxWatchedSeconds: 0,
+          lastPlaybackSeconds: 0,
+          videoDurationSeconds: 0,
+          videoFullyWatched: false,
           attempts: 0,
           bestScore: 0,
           lastScore: 0,
@@ -1720,6 +2043,112 @@ export async function recordVideoOpen(user: User, video: TrainingVideo): Promise
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, eventPath);
+  }
+}
+
+export async function saveVideoWatchProgressCheckpoint(
+  user: User,
+  video: TrainingVideo,
+  checkpoint: {
+    watchedPercent: number;
+    maxWatchedSeconds: number;
+    lastPlaybackSeconds: number;
+    videoDurationSeconds: number;
+    videoFullyWatched: boolean;
+    watchSecondsDelta?: number;
+  },
+): Promise<void> {
+  if (!user.email || !video.id) return;
+  const progressId = `${user.uid}_${video.id}`;
+  const progressPath = `progress/${progressId}`;
+  const progressRef = doc(db, 'progress', progressId);
+  const email = normalizeEmail(user.email);
+  const userName = (user.displayName ?? email).trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
+  const safeSegment = sanitizeSegment(video.segment);
+
+  const boundedDuration = Math.max(
+    0,
+    Math.min(1000000, Number.isFinite(checkpoint.videoDurationSeconds) ? checkpoint.videoDurationSeconds : 0),
+  );
+  const boundedMaxWatched = Math.max(
+    0,
+    Math.min(1000000, Number.isFinite(checkpoint.maxWatchedSeconds) ? checkpoint.maxWatchedSeconds : 0),
+  );
+  const boundedLastPlayback = Math.max(
+    0,
+    Math.min(
+      boundedMaxWatched > 0 ? Math.max(boundedMaxWatched, checkpoint.lastPlaybackSeconds) : 1000000,
+      Number.isFinite(checkpoint.lastPlaybackSeconds) ? checkpoint.lastPlaybackSeconds : 0,
+    ),
+  );
+  const boundedPercent = Math.max(
+    0,
+    Math.min(100, Math.round(Number.isFinite(checkpoint.watchedPercent) ? checkpoint.watchedPercent : 0)),
+  );
+  const boundedDelta = Math.max(
+    0,
+    Math.min(3600, Math.trunc(Number(checkpoint.watchSecondsDelta ?? 0) || 0)),
+  );
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(progressRef);
+      if (snap.exists()) {
+        const existing = snap.data() as Partial<UserVideoProgress>;
+        const prevMax = Math.max(0, Number(existing.maxWatchedSeconds ?? 0) || 0);
+        const prevPct = Math.max(0, Math.min(100, Math.round(Number(existing.watchedPercent ?? 0) || 0)));
+        const prevDur = Math.max(0, Number(existing.videoDurationSeconds ?? 0) || 0);
+        const prevFull = Boolean(existing.videoFullyWatched);
+        const nextMax = Math.max(prevMax, boundedMaxWatched);
+        const nextFull = prevFull || checkpoint.videoFullyWatched || boundedPercent >= 100;
+        const nextPct = nextFull ? 100 : Math.max(prevPct, boundedPercent);
+        const nextDur = Math.max(prevDur, boundedDuration);
+        const nextWatchSeconds = Math.min(
+          10000000,
+          Math.max(0, Math.trunc(Number(existing.watchSeconds) || 0)) + boundedDelta,
+        );
+        const safeResumePos = Math.min(nextMax, boundedLastPlayback);
+        tx.update(progressRef, {
+          userName,
+          segment: safeSegment,
+          watchSeconds: nextWatchSeconds,
+          watchedPercent: nextPct,
+          maxWatchedSeconds: Math.round(nextMax * 10) / 10,
+          lastPlaybackSeconds: Math.round(safeResumePos * 10) / 10,
+          videoDurationSeconds: Math.round(nextDur * 10) / 10,
+          videoFullyWatched: nextFull,
+          lastAccessedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const nextFull = checkpoint.videoFullyWatched || boundedPercent >= 100;
+        const nextPct = nextFull ? 100 : boundedPercent;
+        tx.set(progressRef, {
+          uid: user.uid,
+          userEmail: email,
+          userName,
+          videoId: video.id,
+          segment: safeSegment,
+          viewCount: 1,
+          watchSeconds: boundedDelta,
+          watchedPercent: nextPct,
+          maxWatchedSeconds: Math.round(boundedMaxWatched * 10) / 10,
+          lastPlaybackSeconds: Math.round(Math.min(boundedMaxWatched, boundedLastPlayback) * 10) / 10,
+          videoDurationSeconds: Math.round(boundedDuration * 10) / 10,
+          videoFullyWatched: nextFull,
+          attempts: 0,
+          bestScore: 0,
+          lastScore: 0,
+          passed: false,
+          lastAccessedAt: serverTimestamp(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (error) {
+    // Non-fatal background checkpoint failure — log warning without crashing playback
+    console.warn(`Watch progress checkpoint write skipped at ${progressPath}:`, error);
   }
 }
 
@@ -1788,6 +2217,10 @@ export async function submitQuestionnaireAttempt(
   user: User,
   video: TrainingVideo,
   selectedAnswers: Record<number, number>,
+  completionContext?: {
+    completedTrack?: TrackSegment;
+    completedAudienceId?: string;
+  },
 ): Promise<QuizSubmissionResult> {
   if (!user.email) {
     throw new Error('Authenticated user email is required.');
@@ -1812,6 +2245,17 @@ export async function submitQuestionnaireAttempt(
   const email = normalizeEmail(user.email);
   const userName = (user.displayName ?? email).trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
   const safeSegment = sanitizeSegment(video.segment);
+  const safeCompletedTrack: TrackSegment | '' =
+    completionContext?.completedTrack === 'sales' ||
+    completionContext?.completedTrack === 'operations' ||
+    completionContext?.completedTrack === 'custom'
+      ? completionContext.completedTrack
+      : '';
+  const safeCompletedAudienceId =
+    completionContext?.completedAudienceId &&
+    BLUEPRINT_LIMITS.ID_PATTERN.test(completionContext.completedAudienceId)
+      ? completionContext.completedAudienceId.slice(0, 128)
+      : '';
 
   try {
     await runTransaction(db, async (tx) => {
@@ -1833,8 +2277,18 @@ export async function submitQuestionnaireAttempt(
           lastAccessedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
-        if (!existing.passed && passedNow) {
-          updatePayload.completedAt = serverTimestamp();
+        if (passedNow) {
+          updatePayload.watchedPercent = 100;
+          updatePayload.videoFullyWatched = true;
+          if (!existing.passed) {
+            updatePayload.completedAt = serverTimestamp();
+          }
+          if (safeCompletedTrack) {
+            updatePayload.completedTrack = safeCompletedTrack;
+          }
+          if (safeCompletedAudienceId) {
+            updatePayload.completedAudienceId = safeCompletedAudienceId;
+          }
         }
         tx.update(progressRef, updatePayload);
       } else {
@@ -1846,11 +2300,18 @@ export async function submitQuestionnaireAttempt(
           segment: safeSegment,
           viewCount: 1,
           watchSeconds: 0,
+          watchedPercent: passedNow ? 100 : 0,
+          maxWatchedSeconds: 0,
+          lastPlaybackSeconds: 0,
+          videoDurationSeconds: 0,
+          videoFullyWatched: passedNow,
           attempts: 1,
           bestScore: score,
           lastScore: score,
           passed: passedNow,
           completedAt: passedNow ? serverTimestamp() : null,
+          completedTrack: passedNow ? safeCompletedTrack : '',
+          completedAudienceId: passedNow ? safeCompletedAudienceId : '',
           lastAccessedAt: serverTimestamp(),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -1896,6 +2357,8 @@ export async function submitQuestionnaireAttempt(
       correctCount,
       totalQuestions,
       passed: passedNow,
+      completedTrack: safeCompletedTrack,
+      completedAudienceId: safeCompletedAudienceId,
       submittedAtIso: new Date().toISOString(),
     },
     actorUid: user.uid,
@@ -2106,6 +2569,9 @@ export function subscribeMyTeamAccess(
         operationsAccess: Boolean(data.operationsAccess),
         salesAccess: Boolean(data.salesAccess),
         customAccess: Boolean(data.customAccess),
+        customAudienceIds: Array.isArray(data.customAudienceIds)
+          ? data.customAudienceIds.map((id: unknown) => String(id ?? '').trim()).filter(Boolean)
+          : [],
         updatedBy: String(data.updatedBy ?? ''),
         createdAt: data.createdAt ?? null,
         updatedAt: data.updatedAt ?? null,
@@ -2281,7 +2747,10 @@ export async function recordLoginLog(
   const email = normalizeEmail(user.email);
   if (!isValidEmail(email)) return;
 
-  const hasCustom = access.customAccess || access.hasDirectCustomVideos;
+  const hasCustom =
+    access.customAccess ||
+    access.hasDirectCustomVideos ||
+    (access.customAudienceIds?.length ?? 0) > 0;
   const hasAccess =
     access.isAdmin || access.operationsAccess || access.salesAccess || hasCustom;
 
@@ -2503,8 +2972,15 @@ function mapSalesContract(id: string, data: Record<string, unknown>): SalesContr
     countryName: String(data.countryName ?? (countryType === 'india' ? 'India' : '')),
     address: String(data.address ?? ''),
     nationalIdNumber: String(data.nationalIdNumber ?? ''),
+    nationalIdDocumentDataUrl: String(data.nationalIdDocumentDataUrl ?? ''),
+    referenceEmail: data.referenceEmail ? normalizeEmail(String(data.referenceEmail)) : '',
+    bankAccountNumber: String(data.bankAccountNumber ?? ''),
+    bankIfscCode: String(data.bankIfscCode ?? ''),
+    paypalPaymentLink: String(data.paypalPaymentLink ?? ''),
     paymentMethod: String(data.paymentMethod ?? ''),
     gbpBusinessName: String(data.gbpBusinessName ?? ''),
+    gbpProfileUrl: String(data.gbpProfileUrl ?? ''),
+    gbpRegisteredPhone: String(data.gbpRegisteredPhone ?? ''),
     profilePhotoDataUrl: String(data.profilePhotoDataUrl ?? ''),
     acceptedClauses: Array.isArray(data.acceptedClauses)
       ? data.acceptedClauses.map((c) => String(c)).filter(Boolean)
@@ -2665,8 +3141,15 @@ export async function shareSalesContracts(
           countryName: 'India',
           address: '',
           nationalIdNumber: '',
+          nationalIdDocumentDataUrl: '',
+          referenceEmail: '',
+          bankAccountNumber: '',
+          bankIfscCode: '',
+          paypalPaymentLink: '',
           paymentMethod: '',
           gbpBusinessName: '',
+          gbpProfileUrl: '',
+          gbpRegisteredPhone: '',
           profilePhotoDataUrl: '',
           acceptedClauses: [],
           signatureDataUrl: '',
@@ -2764,8 +3247,15 @@ export async function autoIssueSalesContractOnCertificatePass(
       countryName: 'India',
       address: '',
       nationalIdNumber: '',
+      nationalIdDocumentDataUrl: '',
+      referenceEmail: '',
+      bankAccountNumber: '',
+      bankIfscCode: '',
+      paypalPaymentLink: '',
       paymentMethod: '',
       gbpBusinessName: '',
+      gbpProfileUrl: '',
+      gbpRegisteredPhone: '',
       profilePhotoDataUrl: '',
       acceptedClauses: [],
       signatureDataUrl: '',
@@ -2821,8 +3311,78 @@ export async function submitSalesContract(
   const safeNationalId = input.nationalIdNumber
     .trim()
     .slice(0, BLUEPRINT_LIMITS.CONTRACT_NATIONAL_ID_MAX);
-  const safePayment = input.paymentMethod.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX);
+  const safeNationalIdDoc = (input.nationalIdDocumentDataUrl ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CONTRACT_IMAGE_DATA_URL_MAX);
+  if (
+    safeNationalIdDoc.length < 30 ||
+    !/^data:image\/(png|jpeg|jpg|webp);base64,/.test(safeNationalIdDoc)
+  ) {
+    throw new Error('Uploading a clear National ID proof image is mandatory before signing.');
+  }
+  const rawReferenceEmail = (input.referenceEmail ?? '').trim();
+  const safeReferenceEmail = rawReferenceEmail ? normalizeEmail(rawReferenceEmail) : '';
+  if (safeReferenceEmail && !isValidEmail(safeReferenceEmail)) {
+    throw new Error('Please enter a valid Reference Email ID, or leave it blank.');
+  }
+
+  const safeBankAccount =
+    input.countryType === 'india'
+      ? (input.bankAccountNumber ?? '').trim().slice(0, BLUEPRINT_LIMITS.BANK_ACCOUNT_MAX)
+      : '';
+  const safeBankIfsc =
+    input.countryType === 'india'
+      ? normalizeIfscCode(input.bankIfscCode ?? '').slice(0, BLUEPRINT_LIMITS.BANK_IFSC_MAX)
+      : '';
+  const safePaypalLink =
+    input.countryType === 'international'
+      ? (input.paypalPaymentLink ?? '').trim().slice(0, BLUEPRINT_LIMITS.PAYPAL_LINK_MAX)
+      : '';
+
+  if (input.countryType === 'india') {
+    if (!isValidBankAccountNumber(safeBankAccount)) {
+      throw new Error('Bank Account Number (6–34 digits) is mandatory for contractors in India.');
+    }
+    if (!isValidIfscCode(safeBankIfsc)) {
+      throw new Error(
+        'A valid 11-character IFSC Code (e.g. HDFC0001234) is mandatory for contractors in India.',
+      );
+    }
+  } else {
+    if (!isValidPayPalPaymentLink(safePaypalLink)) {
+      throw new Error(
+        'A valid PayPal payment link (https://paypal.me/... or https://www.paypal.com/...) is mandatory for international contractors.',
+      );
+    }
+  }
+
+  const computedPayment = formatStructuredPayoutSummary({
+    countryType: input.countryType,
+    bankAccountNumber: safeBankAccount,
+    bankIfscCode: safeBankIfsc,
+    paypalPaymentLink: safePaypalLink,
+  });
+  const safePayment = (computedPayment || input.paymentMethod.trim()).slice(
+    0,
+    BLUEPRINT_LIMITS.CONTRACT_PAYMENT_MAX,
+  );
+
   const safeGbp = input.gbpBusinessName.trim().slice(0, BLUEPRINT_LIMITS.CONTRACT_GBP_MAX);
+  const safeGbpUrl = input.gbpProfileUrl.trim().slice(0, BLUEPRINT_LIMITS.GBP_URL_MAX);
+  const safeGbpPhone = input.gbpRegisteredPhone
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.CONTRACT_PHONE_MAX);
+
+  if (safeGbp.length < 2) {
+    throw new Error('Google Business Profile Business Name is mandatory.');
+  }
+  if (!isValidGbpProfileUrl(safeGbpUrl)) {
+    throw new Error('A valid Google Business Profile Link (https://...) is mandatory.');
+  }
+  if (safeGbpPhone.length < 6) {
+    throw new Error('Google Business Profile Registered Mobile Number is mandatory.');
+  }
+
   const safeClauses = Array.from(new Set(input.acceptedClauses)).slice(0, 20);
 
   try {
@@ -2835,8 +3395,15 @@ export async function submitSalesContract(
       countryName: safeCountryName,
       address: safeAddress,
       nationalIdNumber: safeNationalId,
+      nationalIdDocumentDataUrl: safeNationalIdDoc,
+      referenceEmail: safeReferenceEmail,
+      bankAccountNumber: safeBankAccount,
+      bankIfscCode: safeBankIfsc,
+      paypalPaymentLink: safePaypalLink,
       paymentMethod: safePayment,
       gbpBusinessName: safeGbp,
+      gbpProfileUrl: safeGbpUrl,
+      gbpRegisteredPhone: safeGbpPhone,
       profilePhotoDataUrl: input.profilePhotoDataUrl.slice(
         0,
         BLUEPRINT_LIMITS.CONTRACT_IMAGE_DATA_URL_MAX,
@@ -2868,8 +3435,15 @@ export async function submitSalesContract(
         countryName: safeCountryName,
         address: safeAddress,
         nationalIdNumber: safeNationalId,
+        hasNationalIdDocument: safeNationalIdDoc.length >= 30,
+        referenceEmail: safeReferenceEmail,
+        bankAccountNumber: safeBankAccount,
+        bankIfscCode: safeBankIfsc,
+        paypalPaymentLink: safePaypalLink,
         paymentMethod: safePayment,
         gbpBusinessName: safeGbp,
+        gbpProfileUrl: safeGbpUrl,
+        gbpRegisteredPhone: safeGbpPhone,
         acceptedClauses: safeClauses,
         hasProfilePhoto: input.profilePhotoDataUrl.length >= 30,
         hasSignature: input.signatureDataUrl.length >= 30,
@@ -2919,8 +3493,14 @@ export async function approveSalesContract(
         countryName: contract.countryName,
         address: contract.address,
         nationalIdNumber: contract.nationalIdNumber,
+        referenceEmail: contract.referenceEmail,
+        bankAccountNumber: contract.bankAccountNumber,
+        bankIfscCode: contract.bankIfscCode,
+        paypalPaymentLink: contract.paypalPaymentLink,
         paymentMethod: contract.paymentMethod,
         gbpBusinessName: contract.gbpBusinessName,
+        gbpProfileUrl: contract.gbpProfileUrl,
+        gbpRegisteredPhone: contract.gbpRegisteredPhone,
         acceptedClauses: contract.acceptedClauses,
         reviewedBy: normalizeEmail(adminEmail),
         reviewNote: safeNote,
@@ -3087,7 +3667,10 @@ export function subscribeBackupSnapshots(
           rawCol === 'admins' ||
           rawCol === 'progress' ||
           rawCol === 'accessRequests' ||
-          rawCol === 'salesContracts'
+          rawCol === 'salesContracts' ||
+          rawCol === 'customAudiences' ||
+          rawCol === 'audiencePayments' ||
+          rawCol === 'portalSettings'
             ? rawCol
             : 'users';
         return {
@@ -3134,6 +3717,13 @@ export async function restoreVideoFromBackup(
         (a): a is TrackSegment => a === 'operations' || a === 'sales' || a === 'custom',
       )
     : deriveAudiencesFromLegacy((parsed.segment as Segment) ?? 'operations');
+  const rawCustomAudienceIds = Array.isArray(parsed.customAudienceIds)
+    ? parsed.customAudienceIds.map((id) => String(id))
+    : [];
+  const rawCustomAudienceOrders =
+    parsed.customAudienceOrders && typeof parsed.customAudienceOrders === 'object'
+      ? (parsed.customAudienceOrders as Record<string, number>)
+      : {};
   const rawCustomEmails = Array.isArray(parsed.customEmails)
     ? parsed.customEmails.map((e) => String(e))
     : [];
@@ -3167,7 +3757,9 @@ export async function restoreVideoFromBackup(
       description: String(parsed.description ?? ''),
       driveUrl,
       driveFileId,
-      audiences: rawAudiences.length > 0 ? rawAudiences : ['operations'],
+      audiences: rawAudiences.length > 0 || rawCustomAudienceIds.length > 0 ? rawAudiences : ['operations'],
+      customAudienceIds: rawCustomAudienceIds,
+      customAudienceOrders: rawCustomAudienceOrders,
       trackOrders: rawTrackOrders,
       onboardingStage: rawStage,
       customEmails: rawCustomEmails,
@@ -3219,4 +3811,657 @@ export async function restoreTeamAccessFromBackup(
     throw new Error('This snapshot had no active team windows to restore.');
   }
   return `${email} (${restoredTeams.join(', ')})`;
+}
+
+// ---------------------------------------------------------------------------
+// Unlimited Named Custom Audiences, Custom Certificates & Optional Razorpay Paywalls
+// ---------------------------------------------------------------------------
+
+function mapCustomAudience(id: string, data: Record<string, unknown>): CustomAudienceRecord {
+  const rawMode = String(data.paymentMode ?? 'free');
+  const paymentMode: CustomAudiencePaymentMode =
+    rawMode === 'before_course' || rawMode === 'before_certificate' ? rawMode : 'free';
+  const rawCurrency = String(data.paymentCurrency ?? 'INR');
+  const paymentCurrency: CustomAudienceCurrency = rawCurrency === 'USD' ? 'USD' : 'INR';
+  const rawAmount = Number(data.paymentAmount ?? 0);
+  const paymentAmount = Number.isFinite(rawAmount) ? Math.max(0, Math.min(1000000, rawAmount)) : 0;
+
+  return {
+    id,
+    name: String(data.name ?? ''),
+    certificateTitle: String(data.certificateTitle ?? ''),
+    description: String(data.description ?? ''),
+    paymentMode,
+    paymentAmount,
+    paymentCurrency,
+    createdBy: String(data.createdBy ?? ''),
+    createdAt: (data.createdAt as CustomAudienceRecord['createdAt']) ?? null,
+    updatedAt: (data.updatedAt as CustomAudienceRecord['updatedAt']) ?? null,
+  };
+}
+
+export interface SaveCustomAudienceInput {
+  name: string;
+  certificateTitle: string;
+  description?: string;
+  paymentMode: CustomAudiencePaymentMode;
+  paymentAmount: number;
+  paymentCurrency: CustomAudienceCurrency;
+}
+
+export function subscribeAllCustomAudiences(
+  onData: (audiences: CustomAudienceRecord[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'customAudiences'), limit(200));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) =>
+        mapCustomAudience(d.id, d.data() as Record<string, unknown>),
+      );
+      list.sort((a, b) => a.name.localeCompare(b.name));
+      onData(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'customAudiences');
+    },
+  );
+}
+
+/**
+ * Subscribes to specific Custom Audience docs by ID using individual `doc()` listeners
+ * so learners only need `allow get` (zero collection-wide list leak).
+ */
+export function subscribeCustomAudiencesByIds(
+  audienceIds: string[],
+  onData: (audiences: CustomAudienceRecord[]) => void,
+): Unsubscribe {
+  const uniqueIds = Array.from(
+    new Set(audienceIds.filter((id) => id && BLUEPRINT_LIMITS.ID_PATTERN.test(id))),
+  );
+  if (uniqueIds.length === 0) {
+    onData([]);
+    return () => {};
+  }
+
+  const recordMap = new Map<string, CustomAudienceRecord>();
+  const emit = () => {
+    const list = Array.from(recordMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+    onData(list);
+  };
+
+  const unsubs = uniqueIds.map((id) =>
+    onSnapshot(
+      doc(db, 'customAudiences', id),
+      (snap) => {
+        if (snap.exists()) {
+          recordMap.set(id, mapCustomAudience(snap.id, snap.data() as Record<string, unknown>));
+        } else {
+          recordMap.delete(id);
+        }
+        emit();
+      },
+      (error) => {
+        console.warn(`Custom audience listener skipped for ${id}:`, error);
+      },
+    ),
+  );
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
+}
+
+export async function createCustomAudience(
+  input: SaveCustomAudienceInput,
+  adminUid: string,
+): Promise<string> {
+  const name = input.name.trim().slice(0, BLUEPRINT_LIMITS.AUDIENCE_NAME_MAX);
+  const certificateTitle = input.certificateTitle
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.AUDIENCE_CERT_TITLE_MAX);
+  const description = (input.description ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.AUDIENCE_DESC_MAX);
+  const paymentMode: CustomAudiencePaymentMode =
+    input.paymentMode === 'before_course' || input.paymentMode === 'before_certificate'
+      ? input.paymentMode
+      : 'free';
+  const paymentCurrency: CustomAudienceCurrency = input.paymentCurrency === 'USD' ? 'USD' : 'INR';
+  const paymentAmount =
+    paymentMode === 'free'
+      ? 0
+      : Math.max(1, Math.min(1000000, Math.round(Number(input.paymentAmount) || 0)));
+
+  if (name.length < 2) {
+    throw new Error('Custom audience name must be at least 2 characters.');
+  }
+  if (certificateTitle.length < 2) {
+    throw new Error('Custom certificate title must be at least 2 characters.');
+  }
+
+  const audienceId = makeSafeId('aud');
+  const path = `customAudiences/${audienceId}`;
+  try {
+    await setDoc(doc(db, 'customAudiences', audienceId), {
+      name,
+      certificateTitle,
+      description,
+      paymentMode,
+      paymentAmount,
+      paymentCurrency,
+      createdBy: adminUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'customAudiences',
+      documentId: audienceId,
+      action: 'create',
+      summary: `Created custom audience "${name}" (cert: "${certificateTitle}")`,
+      payload: {
+        id: audienceId,
+        name,
+        certificateTitle,
+        description,
+        paymentMode,
+        paymentAmount,
+        paymentCurrency,
+      },
+      actorUid: adminUid,
+    });
+    return audienceId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCustomAudience(
+  audienceId: string,
+  input: SaveCustomAudienceInput,
+  adminUid: string,
+): Promise<void> {
+  const name = input.name.trim().slice(0, BLUEPRINT_LIMITS.AUDIENCE_NAME_MAX);
+  const certificateTitle = input.certificateTitle
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.AUDIENCE_CERT_TITLE_MAX);
+  const description = (input.description ?? '')
+    .trim()
+    .slice(0, BLUEPRINT_LIMITS.AUDIENCE_DESC_MAX);
+  const paymentMode: CustomAudiencePaymentMode =
+    input.paymentMode === 'before_course' || input.paymentMode === 'before_certificate'
+      ? input.paymentMode
+      : 'free';
+  const paymentCurrency: CustomAudienceCurrency = input.paymentCurrency === 'USD' ? 'USD' : 'INR';
+  const paymentAmount =
+    paymentMode === 'free'
+      ? 0
+      : Math.max(1, Math.min(1000000, Math.round(Number(input.paymentAmount) || 0)));
+
+  if (name.length < 2) {
+    throw new Error('Custom audience name must be at least 2 characters.');
+  }
+  if (certificateTitle.length < 2) {
+    throw new Error('Custom certificate title must be at least 2 characters.');
+  }
+
+  const path = `customAudiences/${audienceId}`;
+  try {
+    await updateDoc(doc(db, 'customAudiences', audienceId), {
+      name,
+      certificateTitle,
+      description,
+      paymentMode,
+      paymentAmount,
+      paymentCurrency,
+      updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'customAudiences',
+      documentId: audienceId,
+      action: 'update',
+      summary: `Updated custom audience "${name}" (${paymentMode})`,
+      payload: {
+        id: audienceId,
+        name,
+        certificateTitle,
+        description,
+        paymentMode,
+        paymentAmount,
+        paymentCurrency,
+      },
+      actorUid: adminUid,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCustomAudience(
+  audienceId: string,
+  adminUid: string,
+): Promise<void> {
+  const path = `customAudiences/${audienceId}`;
+  try {
+    const snap = await getDoc(doc(db, 'customAudiences', audienceId));
+    const existingData = snap.exists() ? snap.data() : { id: audienceId };
+    await deleteDoc(doc(db, 'customAudiences', audienceId));
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'customAudiences',
+      documentId: audienceId,
+      action: 'delete',
+      summary: `Deleted custom audience "${String(existingData.name ?? audienceId)}"`,
+      payload: { id: audienceId, ...existingData },
+      actorUid: adminUid,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function grantCustomAudienceEmails(
+  rawEmails: string[],
+  audienceId: string,
+  adminUid: string,
+): Promise<{ added: string[]; invalid: string[] }> {
+  const added: string[] = [];
+  const invalid: string[] = [];
+  if (!audienceId || !BLUEPRINT_LIMITS.ID_PATTERN.test(audienceId)) {
+    throw new Error('Valid custom audience ID is required.');
+  }
+
+  for (const raw of rawEmails) {
+    const email = normalizeEmail(raw);
+    if (!email) continue;
+    if (!isValidEmail(email)) {
+      invalid.push(raw.trim());
+      continue;
+    }
+
+    const path = `teamAccess/${email}`;
+    const ref = doc(db, 'teamAccess', email);
+    try {
+      const snap = await getDoc(ref);
+      const existed = snap.exists();
+      const prevData = existed ? (snap.data() as Partial<TeamAccessRecord>) : {};
+      const prevIds = Array.isArray(prevData.customAudienceIds)
+        ? prevData.customAudienceIds.filter(Boolean)
+        : [];
+      const nextIds = Array.from(new Set([...prevIds, audienceId])).slice(
+        0,
+        BLUEPRINT_LIMITS.MAX_CUSTOM_AUDIENCES_PER_RECORD,
+      );
+
+      if (existed) {
+        await updateDoc(ref, {
+          customAudienceIds: nextIds,
+          updatedBy: adminUid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(ref, {
+          email,
+          displayName: '',
+          operationsAccess: false,
+          salesAccess: false,
+          customAccess: false,
+          customAudienceIds: nextIds,
+          updatedBy: adminUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      added.push(email);
+      void recordAutoBackup({
+        scope: 'admin',
+        collectionName: 'teamAccess',
+        documentId: email,
+        action: existed ? 'update' : 'create',
+        summary: `Added ${email} to custom audience ${audienceId}`,
+        payload: {
+          email,
+          customAudienceIds: nextIds,
+          addedAudienceId: audienceId,
+        },
+        actorUid: adminUid,
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+
+  return { added, invalid };
+}
+
+export async function revokeCustomAudienceEmail(
+  emailInput: string,
+  audienceId: string,
+  adminUid: string,
+): Promise<void> {
+  const email = normalizeEmail(emailInput);
+  const path = `teamAccess/${email}`;
+  const ref = doc(db, 'teamAccess', email);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const current = snap.data() as Partial<TeamAccessRecord>;
+    const prevIds = Array.isArray(current.customAudienceIds)
+      ? current.customAudienceIds.filter(Boolean)
+      : [];
+    const nextIds = prevIds.filter((id) => id !== audienceId);
+    const nextOps = Boolean(current.operationsAccess);
+    const nextSales = Boolean(current.salesAccess);
+    const nextCustom = Boolean(current.customAccess);
+    const deletedCompletely = !nextOps && !nextSales && !nextCustom && nextIds.length === 0;
+
+    if (deletedCompletely) {
+      await deleteDoc(ref);
+    } else {
+      await updateDoc(ref, {
+        customAudienceIds: nextIds,
+        updatedBy: adminUid,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'teamAccess',
+      documentId: email,
+      action: deletedCompletely ? 'delete' : 'update',
+      summary: `Removed ${email} from custom audience ${audienceId}`,
+      payload: {
+        email,
+        removedAudienceId: audienceId,
+        nextCustomAudienceIds: nextIds,
+      },
+      actorUid: adminUid,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Custom Audience Payment & Waiver Records (Razorpay Integration)
+// ---------------------------------------------------------------------------
+
+function mapAudiencePayment(id: string, data: Record<string, unknown>): AudiencePaymentRecord {
+  const rawMode = String(data.paymentMode ?? 'free');
+  const paymentMode: CustomAudiencePaymentMode =
+    rawMode === 'before_course' || rawMode === 'before_certificate' ? rawMode : 'free';
+  const rawCurrency = String(data.currency ?? 'INR');
+  const currency: CustomAudienceCurrency = rawCurrency === 'USD' ? 'USD' : 'INR';
+  const rawStatus = String(data.status ?? 'paid');
+  const status: AudiencePaymentStatus = rawStatus === 'waived' ? 'waived' : 'paid';
+
+  return {
+    id,
+    uid: String(data.uid ?? ''),
+    userEmail: normalizeEmail(String(data.userEmail ?? '')),
+    audienceId: String(data.audienceId ?? ''),
+    paymentMode,
+    amount: Number(data.amount ?? 0),
+    currency,
+    status,
+    razorpayOrderId: String(data.razorpayOrderId ?? ''),
+    razorpayPaymentId: String(data.razorpayPaymentId ?? ''),
+    verificationSignature: String(data.verificationSignature ?? ''),
+    paidAt: (data.paidAt as AudiencePaymentRecord['paidAt']) ?? null,
+    updatedBy: String(data.updatedBy ?? ''),
+    createdAt: (data.createdAt as AudiencePaymentRecord['createdAt']) ?? null,
+    updatedAt: (data.updatedAt as AudiencePaymentRecord['updatedAt']) ?? null,
+  };
+}
+
+export function subscribeMyAudiencePayments(
+  uid: string,
+  onData: (paymentsMap: Record<string, AudiencePaymentRecord>) => void,
+): Unsubscribe {
+  if (!uid) {
+    onData({});
+    return () => {};
+  }
+  const q = query(collection(db, 'audiencePayments'), where('uid', '==', uid), limit(100));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const map: Record<string, AudiencePaymentRecord> = {};
+      snapshot.docs.forEach((d) => {
+        const rec = mapAudiencePayment(d.id, d.data() as Record<string, unknown>);
+        map[rec.audienceId] = rec;
+      });
+      onData(map);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'audiencePayments');
+    },
+  );
+}
+
+export function subscribeAllAudiencePayments(
+  onData: (records: AudiencePaymentRecord[]) => void,
+): Unsubscribe {
+  const q = query(collection(db, 'audiencePayments'), limit(1000));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) =>
+        mapAudiencePayment(d.id, d.data() as Record<string, unknown>),
+      );
+      onData(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'audiencePayments');
+    },
+  );
+}
+
+export async function recordVerifiedAudiencePayment(params: {
+  user: User;
+  audience: CustomAudienceRecord;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  verificationSignature: string;
+}): Promise<void> {
+  const { user, audience, razorpayOrderId, razorpayPaymentId, verificationSignature } = params;
+  if (!user.email) {
+    throw new Error('Verified email is required to record payment.');
+  }
+  const email = normalizeEmail(user.email);
+  const paymentId = `${user.uid}_${audience.id}`;
+  const path = `audiencePayments/${paymentId}`;
+  const ref = doc(db, 'audiencePayments', paymentId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        paymentMode: audience.paymentMode,
+        amount: audience.paymentAmount,
+        currency: audience.paymentCurrency,
+        status: 'paid',
+        razorpayOrderId: razorpayOrderId.trim().slice(0, 128),
+        razorpayPaymentId: razorpayPaymentId.trim().slice(0, 128),
+        verificationSignature: verificationSignature.trim().toLowerCase().slice(0, 128),
+        paidAt: serverTimestamp(),
+        updatedBy: email,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        uid: user.uid,
+        userEmail: email,
+        audienceId: audience.id,
+        paymentMode: audience.paymentMode,
+        amount: audience.paymentAmount,
+        currency: audience.paymentCurrency,
+        status: 'paid',
+        razorpayOrderId: razorpayOrderId.trim().slice(0, 128),
+        razorpayPaymentId: razorpayPaymentId.trim().slice(0, 128),
+        verificationSignature: verificationSignature.trim().toLowerCase().slice(0, 128),
+        paidAt: serverTimestamp(),
+        updatedBy: email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    void recordAutoBackup({
+      scope: 'learner',
+      collectionName: 'audiencePayments',
+      documentId: paymentId,
+      action: snap.exists() ? 'update' : 'create',
+      summary: `Verified Razorpay payment (${audience.paymentCurrency} ${audience.paymentAmount}) for "${audience.name}" — ${email}`,
+      payload: {
+        paymentId,
+        uid: user.uid,
+        userEmail: email,
+        audienceId: audience.id,
+        audienceName: audience.name,
+        amount: audience.paymentAmount,
+        currency: audience.paymentCurrency,
+        razorpayOrderId,
+        razorpayPaymentId,
+        status: 'paid',
+      },
+      actorUid: user.uid,
+      actorEmail: email,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function setAdminAudiencePaymentWaiver(params: {
+  learnerUid: string;
+  learnerEmail: string;
+  audience: CustomAudienceRecord;
+  adminEmail: string;
+}): Promise<void> {
+  const email = normalizeEmail(params.learnerEmail);
+  const paymentId = `${params.learnerUid}_${params.audience.id}`;
+  const path = `audiencePayments/${paymentId}`;
+  const ref = doc(db, 'audiencePayments', paymentId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        status: 'waived',
+        paymentMode: params.audience.paymentMode,
+        amount: 0,
+        currency: params.audience.paymentCurrency,
+        updatedBy: normalizeEmail(params.adminEmail),
+        paidAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        uid: params.learnerUid,
+        userEmail: email,
+        audienceId: params.audience.id,
+        paymentMode: params.audience.paymentMode,
+        amount: 0,
+        currency: params.audience.paymentCurrency,
+        status: 'waived',
+        razorpayOrderId: '',
+        razorpayPaymentId: '',
+        verificationSignature: '',
+        paidAt: serverTimestamp(),
+        updatedBy: normalizeEmail(params.adminEmail),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'audiencePayments',
+      documentId: paymentId,
+      action: snap.exists() ? 'update' : 'create',
+      summary: `Waived fee for ${email} in "${params.audience.name}"`,
+      payload: {
+        paymentId,
+        learnerUid: params.learnerUid,
+        learnerEmail: email,
+        audienceId: params.audience.id,
+        status: 'waived',
+      },
+      actorEmail: params.adminEmail,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function revokeAdminAudiencePaymentWaiver(
+  learnerUid: string,
+  audienceId: string,
+): Promise<void> {
+  const paymentId = `${learnerUid}_${audienceId}`;
+  const path = `audiencePayments/${paymentId}`;
+  try {
+    await deleteDoc(doc(db, 'audiencePayments', paymentId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Global Portal Settings (e.g. Google Business Profile Tutorial Video URL)
+// ---------------------------------------------------------------------------
+
+export function subscribePortalSettings(
+  onData: (settings: PortalSettingsRecord) => void,
+): Unsubscribe {
+  const ref = doc(db, 'portalSettings', 'general');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onData({ gbpGuideVideoUrl: '', updatedBy: '', updatedAt: null });
+        return;
+      }
+      const data = snap.data();
+      onData({
+        gbpGuideVideoUrl: String(data.gbpGuideVideoUrl ?? ''),
+        updatedBy: String(data.updatedBy ?? ''),
+        updatedAt: (data.updatedAt as PortalSettingsRecord['updatedAt']) ?? null,
+      });
+    },
+    (error) => {
+      console.warn('Portal settings listener fallback:', error);
+      onData({ gbpGuideVideoUrl: '', updatedBy: '', updatedAt: null });
+    },
+  );
+}
+
+export async function savePortalSettings(
+  gbpGuideVideoUrl: string,
+  adminEmail: string,
+): Promise<void> {
+  const cleanUrl = gbpGuideVideoUrl.trim().slice(0, 500);
+  if (cleanUrl && !/^https:\/\/.+/i.test(cleanUrl)) {
+    throw new Error('Google Business Profile Tutorial Video Link must start with https://');
+  }
+  const path = 'portalSettings/general';
+  try {
+    await setDoc(doc(db, 'portalSettings', 'general'), {
+      gbpGuideVideoUrl: cleanUrl,
+      updatedBy: normalizeEmail(adminEmail) || 'admin@racforge.com',
+      updatedAt: serverTimestamp(),
+    });
+    void recordAutoBackup({
+      scope: 'admin',
+      collectionName: 'portalSettings',
+      documentId: 'general',
+      action: 'update',
+      summary: `Updated Portal Settings (GBP Tutorial Video Link)`,
+      payload: { gbpGuideVideoUrl: cleanUrl },
+      actorEmail: adminEmail,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
 }

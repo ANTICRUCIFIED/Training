@@ -28,6 +28,8 @@ import {
 } from '../services/mailNotificationService';
 import type {
   AccessRequestRecord,
+  AudiencePaymentRecord,
+  CustomAudienceRecord,
   EngagementEvent,
   LoginAccessRole,
   LoginLogRecord,
@@ -65,6 +67,8 @@ interface AnalyticsDashboardProps {
   userProfiles?: UserProfileRecord[];
   accessRequests?: AccessRequestRecord[];
   salesContracts?: SalesContractRecord[];
+  customAudiences?: CustomAudienceRecord[];
+  allAudiencePayments?: AudiencePaymentRecord[];
 }
 
 type AudienceFilter = 'all' | 'operations' | 'sales' | 'custom';
@@ -112,6 +116,7 @@ interface LearnerVideoDetail {
   status: VideoLearnerStatus;
   viewCount: number;
   watchSeconds: number;
+  watchedPercent: number;
   attempts: number;
   bestScore: number;
   lastScore: number;
@@ -640,6 +645,12 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
         const attempts = prog?.attempts ?? 0;
         const viewCount = prog?.viewCount ?? 0;
         const watchSeconds = prog?.watchSeconds ?? 0;
+        const watchedPercent =
+          typeof prog?.watchedPercent === 'number' && Number.isFinite(prog.watchedPercent)
+            ? Math.max(0, Math.min(100, Math.round(prog.watchedPercent)))
+            : passed || prog?.videoFullyWatched
+              ? 100
+              : 0;
         const bestScore = prog?.bestScore ?? 0;
         const lastScore = prog?.lastScore ?? 0;
         const completedAtMs = prog?.completedAt ? prog.completedAt.toMillis() : 0;
@@ -661,7 +672,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           status = 'overdue';
         } else if (attempts > 0) {
           status = 'failed_attempt';
-        } else if (viewCount > 0 || watchSeconds > 0) {
+        } else if (viewCount > 0 || watchSeconds > 0 || watchedPercent > 0) {
           status = 'in_progress';
         } else if (idx === 0 || prevPassed) {
           status = 'unlocked';
@@ -669,7 +680,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           status = 'locked';
         }
 
-        if (viewCount > 0 || watchSeconds > 0 || attempts > 0 || passed) {
+        if (viewCount > 0 || watchSeconds > 0 || watchedPercent > 0 || attempts > 0 || passed) {
           startedCount += 1;
         }
         if (passed) {
@@ -693,6 +704,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           status,
           viewCount,
           watchSeconds,
+          watchedPercent,
           attempts,
           bestScore,
           lastScore,
@@ -1201,6 +1213,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
           '24h Due By': d.dueAtMs ? formatDueTimestamp(d.dueAtMs) : '—',
           'Overdue By': d.isOverdue ? formatDeadlineDuration(d.overdueByMs) : '—',
           Views: d.viewCount,
+          'Watched (%)': `${d.watchedPercent}%`,
           'Watch Time': formatWatchTime(d.watchSeconds),
           Attempts: d.attempts,
           'Best Score (%)': d.attempts > 0 ? d.bestScore : '—',
@@ -1294,6 +1307,7 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
       '24h Due By': d.dueAtMs ? formatDueTimestamp(d.dueAtMs) : '—',
       'Overdue By': d.isOverdue ? formatDeadlineDuration(d.overdueByMs) : '—',
       Views: d.viewCount,
+      'Watched (%)': `${d.watchedPercent}%`,
       'Watch Time': formatWatchTime(d.watchSeconds),
       'Quiz Attempts': d.attempts,
       'Best Score (%)': d.attempts > 0 ? d.bestScore : '—',
@@ -2337,16 +2351,32 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {selectedUserReport.assignedVideos.some(
-                  (d) => !d.passed && d.deadlineState !== 'locked_contract',
-                ) && (
+                {(() => {
+                  const selectedContract = salesContractByEmail.get(selectedUserReport.email);
+                  const selectedContractSigned =
+                    selectedContract?.status === 'submitted' ||
+                    selectedContract?.status === 'approved';
+                  const isEligibleForDueEmail = (d: LearnerVideoDetail) => {
+                    if (d.passed || d.deadlineState === 'locked_contract') return false;
+                    const isSalesOnlyPost =
+                      d.video.onboardingStage === 'post_onboarding' &&
+                      d.video.audiences.includes('sales') &&
+                      !d.video.audiences.includes('operations') &&
+                      !d.video.audiences.includes('custom');
+                    if (selectedUserReport.salesAccess && isSalesOnlyPost && !selectedContractSigned) {
+                      return false;
+                    }
+                    return true;
+                  };
+                  const eligiblePending = selectedUserReport.assignedVideos.filter(
+                    isEligibleForDueEmail,
+                  );
+                  if (eligiblePending.length === 0) return null;
+                  return (
                   <button
                     type="button"
                     disabled={sendingReminderEmail === selectedUserReport.email}
                     onClick={async () => {
-                      const eligiblePending = selectedUserReport.assignedVideos.filter(
-                        (d) => !d.passed && d.deadlineState !== 'locked_contract',
-                      );
                       if (eligiblePending.length === 0) return;
                       setSendingReminderEmail(selectedUserReport.email);
                       setReminderFeedback(null);
@@ -2392,7 +2422,8 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                         : 'Send Due Modules Email'}
                     </span>
                   </button>
-                )}
+                  );
+                })()}
                 {selectedUserReport.isOverdueDefaulter && (
                   <button
                     type="button"
@@ -2666,8 +2697,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                                   <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                                     {item.viewCount}
                                   </td>
-                                  <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                                    {formatWatchTime(item.watchSeconds)}
+                                  <td className="py-2.5 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                                    <div>{formatWatchTime(item.watchSeconds)}</div>
+                                    <div className="text-[11px] text-[#1F6E82] font-semibold">
+                                      {item.watchedPercent}% watched
+                                    </div>
                                   </td>
                                   <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                                     {item.attempts}
@@ -3012,8 +3046,11 @@ export const AnalyticsDashboard: React.FC<AnalyticsDashboardProps> = ({
                         <td className="py-3 px-4 text-right font-mono tabular-nums">
                           {detail.viewCount}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums">
-                          {formatWatchTime(detail.watchSeconds)}
+                        <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                          <div>{formatWatchTime(detail.watchSeconds)}</div>
+                          <div className="text-[11px] text-[#1F6E82] font-semibold">
+                            {detail.watchedPercent}% watched
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums">
                           {detail.attempts}

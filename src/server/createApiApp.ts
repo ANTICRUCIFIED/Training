@@ -59,10 +59,12 @@ interface LearnerEventRequestBody {
   roleTitle?: unknown;
   courseTitle?: unknown;
   videoTitle?: unknown;
+  gbpGuideVideoUrl?: unknown;
   phone?: unknown;
   country?: unknown;
   nationalIdNumber?: unknown;
   address?: unknown;
+  referenceEmail?: unknown;
   preferredPaymentMethod?: unknown;
   contractRefNo?: unknown;
   countryName?: unknown;
@@ -80,6 +82,13 @@ interface AdminAlertRequestBody {
   country?: unknown;
   nationalIdNumber?: unknown;
   address?: unknown;
+  referenceEmail?: unknown;
+  bankAccountNumber?: unknown;
+  bankIfscCode?: unknown;
+  paypalPaymentLink?: unknown;
+  gbpBusinessName?: unknown;
+  gbpProfileUrl?: unknown;
+  gbpRegisteredPhone?: unknown;
   preferredPaymentMethod?: unknown;
   contractRefNo?: unknown;
   countryName?: unknown;
@@ -100,6 +109,7 @@ type CrmSyncEventType =
   | 'certificate_issued'
   | 'sales_contract_updated'
   | 'onboarding_completed'
+  | 'audience_payment_completed'
   | 'full_sync';
 
 const GOOGLE_SECURETOKEN_CERTS_URL =
@@ -619,7 +629,12 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
         country: cleanSingleLine(body.country, 80, '—'),
         nationalIdNumber: cleanSingleLine(body.nationalIdNumber, 80, '—'),
         address: cleanSingleLine(body.address, 500, '—'),
-        preferredPaymentMethod: cleanSingleLine(body.preferredPaymentMethod, 200, 'PayPal'),
+        referenceEmail: cleanSingleLine(body.referenceEmail, 254, ''),
+        preferredPaymentMethod: cleanSingleLine(
+          body.preferredPaymentMethod,
+          200,
+          'Skipped (to be provided at contract signing)',
+        ),
       });
       break;
     }
@@ -660,8 +675,10 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
           year: 'numeric',
         }),
       );
-      const roleTitle = cleanSingleLine(body.roleTitle, 120, '');
+      const roleTitle = cleanSingleLine(body.roleTitle, 160, '');
       const videoTitle = cleanSingleLine(body.videoTitle, 200, '');
+      const rawGbpUrl = cleanSingleLine(body.gbpGuideVideoUrl, 500, '');
+      const safeGbpUrl = /^https:\/\/.+/i.test(rawGbpUrl) ? rawGbpUrl : '';
       built = buildCertificateIssuedEmail({
         certificateType: 'preliminary',
         learnerName,
@@ -669,6 +686,7 @@ async function handleLearnerMailEvent(req: Request, res: Response): Promise<void
         issueDate,
         roleTitle,
         videoTitle,
+        gbpGuideVideoUrl: safeGbpUrl,
       });
       break;
     }
@@ -843,9 +861,14 @@ async function handleAdminAlertEmail(req: Request, res: Response): Promise<void>
           { label: 'Country', value: cleanSingleLine(body.country, 80, '—') },
           { label: 'National ID No.', value: cleanSingleLine(body.nationalIdNumber, 80, '—') },
           { label: 'Address', value: cleanSingleLine(body.address, 500, '—') },
+          { label: 'Reference Email ID', value: cleanSingleLine(body.referenceEmail, 254, '') },
           {
-            label: 'Preferred Payout Method',
-            value: cleanSingleLine(body.preferredPaymentMethod, 200, 'PayPal'),
+            label: 'Payout Method',
+            value: cleanSingleLine(
+              body.preferredPaymentMethod,
+              200,
+              'Skipped (pending contract signing)',
+            ),
           },
         ],
       });
@@ -882,9 +905,16 @@ async function handleAdminAlertEmail(req: Request, res: Response): Promise<void>
           { label: 'Country / Jurisdiction', value: cleanSingleLine(body.countryName, 80, 'India') },
           { label: 'Phone', value: cleanSingleLine(body.phone, 40, '—') },
           { label: 'National ID No.', value: cleanSingleLine(body.nationalIdNumber, 80, '—') },
+          { label: 'Reference Email ID', value: cleanSingleLine(body.referenceEmail, 254, '') },
           {
             label: 'Payment Method',
-            value: cleanSingleLine(body.preferredPaymentMethod, 200, 'PayPal'),
+            value: cleanSingleLine(body.preferredPaymentMethod, 200, '—'),
+          },
+          { label: 'GBP Business Name', value: cleanSingleLine(body.gbpBusinessName, 160, '') },
+          { label: 'GBP Profile Link', value: cleanSingleLine(body.gbpProfileUrl, 500, '') },
+          {
+            label: 'GBP Registered Mobile',
+            value: cleanSingleLine(body.gbpRegisteredPhone, 40, ''),
           },
         ],
       });
@@ -1028,6 +1058,7 @@ async function handleCrmSyncEvent(req: Request, res: Response): Promise<void> {
     'certificate_issued',
     'sales_contract_updated',
     'onboarding_completed',
+    'audience_payment_completed',
     'full_sync',
   ]);
 
@@ -1043,6 +1074,7 @@ async function handleCrmSyncEvent(req: Request, res: Response): Promise<void> {
     eventType === 'first_login_profile_completed' ||
     eventType === 'certificate_issued' ||
     eventType === 'onboarding_completed' ||
+    eventType === 'audience_payment_completed' ||
     (eventType === 'sales_contract_updated' &&
       (body.contractStatus === 'submitted' || body.contractStatus === 'invited'));
 
@@ -1103,23 +1135,51 @@ async function handleCrmSyncEvent(req: Request, res: Response): Promise<void> {
     'country',
     'address',
     'nationalIdNumber',
+    'referenceEmail',
+    'payoutType',
+    'bankAccountNumber',
+    'bankIfscCode',
+    'paypalPaymentLink',
     'preferredPaymentMethod',
+    'gbpBusinessName',
+    'gbpProfileUrl',
+    'gbpRegisteredPhone',
     'contractStatus',
     'contractRefNo',
     'certificateType',
     'certificateId',
     'roleTitle',
+    'audienceName',
     'issueDate',
     'trackLabel',
+    'paymentStatus',
+    'paymentCurrency',
+    'razorpayPaymentId',
   ] as const;
   for (const field of stringFields) {
     if (typeof body[field] === 'string' && body[field].trim()) {
       sanitizedPayload[field] = cleanSingleLine(body[field], 500, '');
     }
   }
-  for (const boolField of ['operationsAccess', 'salesAccess', 'customAccess'] as const) {
+  for (const boolField of [
+    'operationsAccess',
+    'salesAccess',
+    'customAccess',
+    'nationalIdDocumentUploaded',
+  ] as const) {
     if (typeof body[boolField] === 'boolean') {
       sanitizedPayload[boolField] = body[boolField];
+    }
+  }
+  if (typeof body.paymentAmount === 'number' && Number.isFinite(body.paymentAmount)) {
+    sanitizedPayload.paymentAmount = Math.max(0, Math.min(1000000, body.paymentAmount));
+  }
+  for (const listField of ['customAudienceIds', 'customAudienceNames'] as const) {
+    if (Array.isArray(body[listField])) {
+      sanitizedPayload[listField] = body[listField]
+        .slice(0, 30)
+        .map((v) => cleanSingleLine(v, 120, ''))
+        .filter(Boolean);
     }
   }
 
@@ -1152,6 +1212,105 @@ async function handleCrmSyncEvent(req: Request, res: Response): Promise<void> {
   }
 }
 
+async function handleCrmWebhookPing(req: Request, res: Response): Promise<void> {
+  const authResult = await authenticateBearerRequest(
+    req,
+    res,
+    'Administrator authentication is required to test the CRM webhook.',
+  );
+  if (!authResult) return;
+
+  try {
+    const isAdmin = await isVerifiedPortalAdmin(authResult.user.email, authResult.idToken);
+    if (!isAdmin) {
+      res.status(403).json({
+        ok: false,
+        code: 'FORBIDDEN',
+        error: 'Only administrators can test the CRM portal webhook.',
+      });
+      return;
+    }
+  } catch {
+    res
+      .status(503)
+      .json({ ok: false, code: 'ADMIN_CHECK_FAILED', error: 'Admin verification failed.' });
+    return;
+  }
+
+  const webhookRaw = (process.env.RACFORGE_CRM_WEBHOOK_URL ?? '').trim();
+  if (!webhookRaw) {
+    res.status(200).json({
+      ok: false,
+      configured: false,
+      code: 'CRM_WEBHOOK_NOT_CONFIGURED',
+      error: 'RACFORGE_CRM_WEBHOOK_URL is not configured in server secrets.',
+    });
+    return;
+  }
+
+  let webhookUrl: string;
+  let webhookOrigin = '';
+  try {
+    webhookUrl = validateSafeWebhookUrl(webhookRaw);
+    const parsed = new URL(webhookUrl);
+    webhookOrigin = `${parsed.origin}${parsed.pathname}`;
+  } catch (err) {
+    res.status(200).json({
+      ok: false,
+      configured: true,
+      code: 'INVALID_CRM_WEBHOOK_URL',
+      error: err instanceof Error ? err.message : 'Invalid CRM webhook URL.',
+    });
+    return;
+  }
+
+  const syncSecret = (process.env.RACFORGE_SYNC_SECRET ?? '').trim();
+  const startedAt = Date.now();
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (syncSecret) {
+      headers['X-Racforge-Sync-Secret'] = syncSecret;
+    }
+    const webhookRes = await fetch(webhookUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sourcePortal: 'TRAINING',
+        eventType: 'full_sync',
+        ping: true,
+        email: authResult.user.email,
+        fullName: 'RAC Forge Admin Webhook Health Check',
+        syncedAt: new Date().toISOString(),
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const latencyMs = Date.now() - startedAt;
+    const rawText = (await webhookRes.text().catch(() => '')).trim().slice(0, 300);
+    res.status(200).json({
+      ok: webhookRes.ok,
+      configured: true,
+      secretConfigured: Boolean(syncSecret),
+      endpoint: webhookOrigin,
+      httpStatus: webhookRes.status,
+      latencyMs,
+      responsePreview: rawText || webhookRes.statusText || 'Empty response',
+      error: webhookRes.ok
+        ? undefined
+        : `CRM webhook responded with HTTP ${webhookRes.status}.`,
+    });
+  } catch (err) {
+    res.status(200).json({
+      ok: false,
+      configured: true,
+      secretConfigured: Boolean(syncSecret),
+      endpoint: webhookOrigin,
+      latencyMs: Date.now() - startedAt,
+      code: 'CRM_WEBHOOK_UNREACHABLE',
+      error: err instanceof Error ? err.message : 'Could not reach CRM webhook.',
+    });
+  }
+}
+
 interface VideoStreamTicketPayload {
   f: string; // fileId
   u: string; // uid
@@ -1160,13 +1319,20 @@ interface VideoStreamTicketPayload {
 }
 
 interface DriveConfirmCacheEntry {
+  actionUrl?: string;
   confirmParam?: string;
   uuidParam?: string;
+  atParam?: string;
   cookieHeader?: string;
   expiresAtMs: number;
 }
 
-const SAFE_DRIVE_PARAM_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_DRIVE_PARAM_REGEX = /^[a-zA-Z0-9_.:-]{1,256}$/;
+const ALLOWED_DRIVE_DOWNLOAD_HOSTS = new Set([
+  'drive.usercontent.google.com',
+  'drive.google.com',
+  'docs.google.com',
+]);
 const MAX_DRIVE_CONFIRM_CACHE = 500;
 const driveConfirmCache = new Map<string, DriveConfirmCacheEntry>();
 
@@ -1280,24 +1446,55 @@ async function handleVideoStreamToken(req: Request, res: Response): Promise<void
   });
 }
 
+function sanitizeDriveActionUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return undefined;
+  const decoded = rawUrl.replace(/&amp;/g, '&').trim();
+  try {
+    const parsed = new URL(decoded);
+    if (parsed.protocol !== 'https:') return undefined;
+    if (!ALLOWED_DRIVE_DOWNLOAD_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
 function extractDriveConfirmParamsFromHtml(html: string): {
+  actionUrl?: string;
   confirm?: string;
   uuid?: string;
+  at?: string;
+  isQuotaExceeded?: boolean;
 } {
-  const uuidMatch =
-    html.match(/name=["']uuid["'][^>]*value=["']([a-zA-Z0-9_-]{1,128})["']/i) ??
-    html.match(/value=["']([a-zA-Z0-9_-]{1,128})["'][^>]*name=["']uuid["']/i) ??
-    html.match(/[?&]uuid=([a-zA-Z0-9_-]{1,128})/i);
-  const confirmMatch =
-    html.match(/name=["']confirm["'][^>]*value=["']([a-zA-Z0-9_-]{1,128})["']/i) ??
-    html.match(/value=["']([a-zA-Z0-9_-]{1,128})["'][^>]*name=["']confirm["']/i) ??
-    html.match(/[?&]confirm=([a-zA-Z0-9_-]{1,128})/i);
+  const isQuotaExceeded =
+    /too many users have viewed or downloaded|download quota exceeded/i.test(html);
 
-  const uuid = uuidMatch?.[1] && SAFE_DRIVE_PARAM_REGEX.test(uuidMatch[1]) ? uuidMatch[1] : undefined;
-  const confirm =
-    confirmMatch?.[1] && SAFE_DRIVE_PARAM_REGEX.test(confirmMatch[1]) ? confirmMatch[1] : 't';
+  const formActionMatch =
+    html.match(/<form[^>]*id=["']download-form["'][^>]*action=["']([^"']+)["']/i) ??
+    html.match(/<form[^>]*action=["']([^"']+)["'][^>]*id=["']download-form["']/i) ??
+    html.match(/<form[^>]*action=["'](https:\/\/drive\.usercontent\.google\.com\/[^"']+)["']/i);
+  const actionUrl = sanitizeDriveActionUrl(formActionMatch?.[1]);
 
-  return { confirm, uuid };
+  const extractInput = (fieldName: string): string | undefined => {
+    const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re1 = new RegExp(
+      `<input[^>]*name=["']${escaped}["'][^>]*value=["']([^"']{1,256})["']`,
+      'i',
+    );
+    const re2 = new RegExp(
+      `<input[^>]*value=["']([^"']{1,256})["'][^>]*name=["']${escaped}["']`,
+      'i',
+    );
+    const re3 = new RegExp(`[?&]${escaped}=([a-zA-Z0-9_.:-]{1,256})`, 'i');
+    const raw = (html.match(re1)?.[1] ?? html.match(re2)?.[1] ?? html.match(re3)?.[1] ?? '').trim();
+    return raw && SAFE_DRIVE_PARAM_REGEX.test(raw) ? raw : undefined;
+  };
+
+  const uuid = extractInput('uuid');
+  const confirm = extractInput('confirm') ?? 't';
+  const at = extractInput('at');
+
+  return { actionUrl, confirm, uuid, at, isQuotaExceeded };
 }
 
 function extractSafeCookiePairs(res: globalThis.Response): string | undefined {
@@ -1311,12 +1508,100 @@ function extractSafeCookiePairs(res: globalThis.Response): string | undefined {
   return pairs.length > 0 ? pairs.join('; ') : undefined;
 }
 
+const MAX_STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB chunks stay well below Vercel (4.5 MB) and Cloud Run (32 MB) limits
+
+function clampByteRangeHeader(rawRange: string | undefined): {
+  clampedRange: string;
+  wasClamped: boolean;
+  originalRange?: string;
+} {
+  const defaultRange = `bytes=0-${MAX_STREAM_CHUNK_BYTES - 1}`;
+  if (!rawRange) {
+    return { clampedRange: defaultRange, wasClamped: true };
+  }
+  const trimmed = rawRange.trim();
+  // Suffix range: bytes=-N
+  const suffixMatch = /^bytes=-(\d+)$/i.exec(trimmed);
+  if (suffixMatch) {
+    const suffixLen = Number.parseInt(suffixMatch[1], 10);
+    if (Number.isFinite(suffixLen) && suffixLen > 0) {
+      const capped = Math.min(suffixLen, MAX_STREAM_CHUNK_BYTES);
+      return {
+        clampedRange: `bytes=-${capped}`,
+        wasClamped: capped !== suffixLen,
+        originalRange: trimmed,
+      };
+    }
+    return { clampedRange: defaultRange, wasClamped: true, originalRange: trimmed };
+  }
+
+  // Standard range: bytes=START- or bytes=START-END
+  const rangeMatch = /^bytes=(\d+)-(\d*)$/i.exec(trimmed);
+  if (!rangeMatch) {
+    return { clampedRange: defaultRange, wasClamped: true };
+  }
+
+  const start = Number.parseInt(rangeMatch[1], 10);
+  if (!Number.isFinite(start) || start < 0) {
+    return { clampedRange: defaultRange, wasClamped: true };
+  }
+
+  const maxEnd = start + MAX_STREAM_CHUNK_BYTES - 1;
+  if (!rangeMatch[2]) {
+    return {
+      clampedRange: `bytes=${start}-${maxEnd}`,
+      wasClamped: true,
+      originalRange: trimmed,
+    };
+  }
+
+  const requestedEnd = Number.parseInt(rangeMatch[2], 10);
+  if (!Number.isFinite(requestedEnd) || requestedEnd < start) {
+    return {
+      clampedRange: `bytes=${start}-${maxEnd}`,
+      wasClamped: true,
+      originalRange: trimmed,
+    };
+  }
+
+  if (requestedEnd > maxEnd) {
+    return {
+      clampedRange: `bytes=${start}-${maxEnd}`,
+      wasClamped: true,
+      originalRange: trimmed,
+    };
+  }
+
+  return {
+    clampedRange: `bytes=${start}-${requestedEnd}`,
+    wasClamped: false,
+    originalRange: trimmed,
+  };
+}
+
+function normalizePlayableVideoContentType(rawContentType: string): string {
+  const base = rawContentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (
+    !base ||
+    base.includes('octet-stream') ||
+    base === 'application/force-download' ||
+    base === 'application/mp4' ||
+    base === 'video/x-m4v' ||
+    base === 'video/quicktime'
+  ) {
+    return 'video/mp4';
+  }
+  return base;
+}
+
 function isNonVideoMetadataResponse(res: globalThis.Response): boolean {
   const ct = (res.headers.get('content-type') ?? '').toLowerCase();
   return (
-    ct.includes('text/html') ||
+    ct.startsWith('text/') ||
     ct.includes('application/xhtml') ||
-    ct.includes('application/json')
+    ct.includes('application/json') ||
+    ct.includes('application/xml') ||
+    ct.startsWith('image/')
   );
 }
 
@@ -1327,11 +1612,12 @@ async function fetchDriveUpstreamVideo(params: {
   signal: AbortSignal;
 }): Promise<{
   upstreamRes: globalThis.Response | null;
-  failureCode?: 'DRIVE_FILE_NOT_SHARED';
+  failureCode?: 'DRIVE_FILE_NOT_SHARED' | 'DRIVE_QUOTA_EXCEEDED';
   failureDetail?: string;
 }> {
   const { fileId, driveAccessToken, rangeHeader, signal } = params;
   const cacheEntry = getDriveConfirmCache(fileId);
+  let sawQuotaExceeded = false;
 
   // 1. If a drive.file OAuth access token is active in the ticket, try per-file Drive v3 media stream first
   if (driveAccessToken) {
@@ -1352,7 +1638,10 @@ async function fetchDriveUpstreamVideo(params: {
         redirect: 'follow',
         signal,
       });
-      if ((apiRes.ok || apiRes.status === 206) && !isNonVideoMetadataResponse(apiRes)) {
+      if (
+        (apiRes.ok || apiRes.status === 206 || apiRes.status === 416) &&
+        !isNonVideoMetadataResponse(apiRes)
+      ) {
         return { upstreamRes: apiRes };
       }
       if (apiRes.body) {
@@ -1363,21 +1652,33 @@ async function fetchDriveUpstreamVideo(params: {
     }
   }
 
-  const buildDownloadUrl = (confirmVal: string, uuidVal?: string): string => {
-    let url =
-      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}` +
-      `&export=download&confirm=${encodeURIComponent(confirmVal)}`;
-    if (uuidVal) {
-      url += `&uuid=${encodeURIComponent(uuidVal)}`;
+  const buildDownloadUrl = (opts: {
+    baseUrl?: string;
+    confirmVal?: string;
+    uuidVal?: string;
+    atVal?: string;
+  }): string => {
+    const base = opts.baseUrl || 'https://drive.usercontent.google.com/download';
+    const url = new URL(base);
+    url.searchParams.set('id', fileId);
+    url.searchParams.set('export', 'download');
+    url.searchParams.set('confirm', opts.confirmVal || 't');
+    if (opts.uuidVal) {
+      url.searchParams.set('uuid', opts.uuidVal);
     }
-    return url;
+    if (opts.atVal) {
+      url.searchParams.set('at', opts.atVal);
+    }
+    return url.toString();
   };
 
-  const makeHeaders = (cookie?: string): Record<string, string> => {
+  const makeHeaders = (cookie?: string, includeRange = true): Record<string, string> => {
     const h: Record<string, string> = {
-      'User-Agent': 'Mozilla/5.0 (compatible; RACForgeTrainingPortal/1.0)',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: '*/*',
     };
-    if (rangeHeader) {
+    if (includeRange && rangeHeader) {
       h.Range = rangeHeader;
     }
     if (cookie) {
@@ -1386,86 +1687,155 @@ async function fetchDriveUpstreamVideo(params: {
     return h;
   };
 
-  // 2. Try direct usercontent download (handles "Anyone with the link → Viewer")
-  const initialUrl = buildDownloadUrl(
-    cacheEntry.confirmParam ?? 't',
-    cacheEntry.uuidParam,
-  );
-  const firstRes = await fetch(initialUrl, {
-    method: 'GET',
-    headers: makeHeaders(cacheEntry.cookieHeader),
-    redirect: 'follow',
-    signal,
-  });
-
-  if ((firstRes.ok || firstRes.status === 206) && !isNonVideoMetadataResponse(firstRes)) {
-    return { upstreamRes: firstRes };
-  }
-
-  const firstType = (firstRes.headers.get('content-type') ?? '').toLowerCase();
-  const isFirstHtml = firstType.includes('text/html') || firstType.includes('application/xhtml');
-
-  if (isFirstHtml) {
-    const cookieHeader = extractSafeCookiePairs(firstRes) ?? cacheEntry.cookieHeader;
+  const tryConfirmFromHtmlResponse = async (
+    htmlRes: globalThis.Response,
+  ): Promise<globalThis.Response | null> => {
+    const cookieHeader = extractSafeCookiePairs(htmlRes) ?? cacheEntry.cookieHeader;
     let htmlSnippet = '';
     try {
-      const buf = await firstRes.arrayBuffer();
-      htmlSnippet = Buffer.from(buf.slice(0, 131072)).toString('utf8');
+      const buf = await htmlRes.arrayBuffer();
+      htmlSnippet = Buffer.from(buf.slice(0, 196608)).toString('utf8');
     } catch {
       htmlSnippet = '';
     }
 
-    const { confirm, uuid } = extractDriveConfirmParamsFromHtml(htmlSnippet);
-    if (uuid) {
-      cacheEntry.confirmParam = confirm ?? 't';
-      cacheEntry.uuidParam = uuid;
+    const parsed = extractDriveConfirmParamsFromHtml(htmlSnippet);
+    if (parsed.isQuotaExceeded) {
+      sawQuotaExceeded = true;
+    }
+
+    if (parsed.uuid || parsed.at || parsed.actionUrl) {
+      cacheEntry.actionUrl = parsed.actionUrl ?? cacheEntry.actionUrl;
+      cacheEntry.confirmParam = parsed.confirm ?? 't';
+      cacheEntry.uuidParam = parsed.uuid ?? cacheEntry.uuidParam;
+      cacheEntry.atParam = parsed.at ?? cacheEntry.atParam;
       if (cookieHeader) {
         cacheEntry.cookieHeader = cookieHeader;
       }
 
-      const confirmedUrl = buildDownloadUrl(cacheEntry.confirmParam, uuid);
-      const secondRes = await fetch(confirmedUrl, {
+      const confirmedUrl = buildDownloadUrl({
+        baseUrl: cacheEntry.actionUrl,
+        confirmVal: cacheEntry.confirmParam,
+        uuidVal: cacheEntry.uuidParam,
+        atVal: cacheEntry.atParam,
+      });
+      const confirmedRes = await fetch(confirmedUrl, {
         method: 'GET',
-        headers: makeHeaders(cookieHeader),
+        headers: makeHeaders(cookieHeader, true),
         redirect: 'follow',
         signal,
       });
 
-      if ((secondRes.ok || secondRes.status === 206) && !isNonVideoMetadataResponse(secondRes)) {
-        return { upstreamRes: secondRes };
+      if ((confirmedRes.ok || confirmedRes.status === 206) && !isNonVideoMetadataResponse(confirmedRes)) {
+        return confirmedRes;
       }
-      if (secondRes.body) {
-        await secondRes.body.cancel().catch(() => {});
+      if (confirmedRes.body) {
+        await confirmedRes.body.cancel().catch(() => {});
       }
     }
-  } else if (firstRes.body) {
-    await firstRes.body.cancel().catch(() => {});
+    return null;
+  };
+
+  // 2. Try direct usercontent download (handles "Anyone with the link → Viewer" + cached virus-scan confirm params)
+  try {
+    const hadCachedParams = Boolean(
+      cacheEntry.actionUrl || cacheEntry.uuidParam || cacheEntry.atParam || cacheEntry.cookieHeader,
+    );
+    const initialUrl = buildDownloadUrl({
+      baseUrl: cacheEntry.actionUrl,
+      confirmVal: cacheEntry.confirmParam ?? 't',
+      uuidVal: cacheEntry.uuidParam,
+      atVal: cacheEntry.atParam,
+    });
+    const firstRes = await fetch(initialUrl, {
+      method: 'GET',
+      headers: makeHeaders(cacheEntry.cookieHeader, true),
+      redirect: 'follow',
+      signal,
+    });
+
+    if (
+      (firstRes.ok || firstRes.status === 206 || firstRes.status === 416) &&
+      !isNonVideoMetadataResponse(firstRes)
+    ) {
+      return { upstreamRes: firstRes };
+    }
+
+    const firstType = (firstRes.headers.get('content-type') ?? '').toLowerCase();
+    if (firstType.includes('text/html') || firstType.includes('application/xhtml')) {
+      const confirmed = await tryConfirmFromHtmlResponse(firstRes);
+      if (confirmed) return { upstreamRes: confirmed };
+    } else {
+      if (firstRes.body) {
+        await firstRes.body.cancel().catch(() => {});
+      }
+      // If cached Drive confirm tokens expired (e.g., 400/403/410), clear cache and retry fresh once
+      if (hadCachedParams && firstRes.status >= 400 && firstRes.status < 500) {
+        cacheEntry.actionUrl = undefined;
+        cacheEntry.confirmParam = undefined;
+        cacheEntry.uuidParam = undefined;
+        cacheEntry.atParam = undefined;
+        cacheEntry.cookieHeader = undefined;
+        const freshUrl = buildDownloadUrl({ confirmVal: 't' });
+        const freshRes = await fetch(freshUrl, {
+          method: 'GET',
+          headers: makeHeaders(undefined, true),
+          redirect: 'follow',
+          signal,
+        });
+        if ((freshRes.ok || freshRes.status === 206) && !isNonVideoMetadataResponse(freshRes)) {
+          return { upstreamRes: freshRes };
+        }
+        const freshType = (freshRes.headers.get('content-type') ?? '').toLowerCase();
+        if (freshType.includes('text/html') || freshType.includes('application/xhtml')) {
+          const confirmed = await tryConfirmFromHtmlResponse(freshRes);
+          if (confirmed) return { upstreamRes: confirmed };
+        } else if (freshRes.body) {
+          await freshRes.body.cancel().catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // Fall through to uc endpoint
   }
 
-  // 3. Fallback public Drive uc endpoint
+  // 3. Fallback public Drive uc endpoint (also parses virus-scan confirmation form if HTML is returned)
   try {
     const ucUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`;
     const ucRes = await fetch(ucUrl, {
       method: 'GET',
-      headers: makeHeaders(),
+      headers: makeHeaders(cacheEntry.cookieHeader, true),
       redirect: 'follow',
       signal,
     });
     if ((ucRes.ok || ucRes.status === 206) && !isNonVideoMetadataResponse(ucRes)) {
       return { upstreamRes: ucRes };
     }
-    if (ucRes.body) {
+    const ucType = (ucRes.headers.get('content-type') ?? '').toLowerCase();
+    if (ucType.includes('text/html') || ucType.includes('application/xhtml')) {
+      const confirmed = await tryConfirmFromHtmlResponse(ucRes);
+      if (confirmed) return { upstreamRes: confirmed };
+    } else if (ucRes.body) {
       await ucRes.body.cancel().catch(() => {});
     }
   } catch {
     // ignore fallback failure
   }
 
+  if (sawQuotaExceeded) {
+    return {
+      upstreamRes: null,
+      failureCode: 'DRIVE_QUOTA_EXCEEDED',
+      failureDetail:
+        'Google Drive temporarily rate-limited direct downloads for this video. Please retry shortly or re-share a fresh copy.',
+    };
+  }
+
   return {
     upstreamRes: null,
     failureCode: 'DRIVE_FILE_NOT_SHARED',
     failureDetail:
-      'Direct byte streaming unavailable; falling back to embedded Drive playback.',
+      'Direct non-forwardable video streaming is unavailable. Make sure this Google Drive file is shared as "Anyone with the link → Viewer".',
   };
 }
 
@@ -1490,27 +1860,44 @@ async function handleVideoStreamProxy(req: Request, res: Response): Promise<void
   }
 
   let rangeHeader: string | undefined;
+  let fallbackUnclampedRange: string | undefined;
   if (isProbe) {
-    rangeHeader = 'bytes=0-1';
-  } else if (
-    typeof req.headers.range === 'string' &&
-    /^bytes=\d*-\d*$/i.test(req.headers.range.trim())
-  ) {
-    rangeHeader = req.headers.range.trim();
+    rangeHeader = 'bytes=0-31';
+  } else {
+    const rawHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : undefined;
+    const clamped = clampByteRangeHeader(rawHeader);
+    rangeHeader = clamped.clampedRange;
+    if (clamped.wasClamped && clamped.originalRange) {
+      fallbackUnclampedRange = clamped.originalRange;
+    }
   }
 
   const controller = new AbortController();
-  req.on('close', () => {
-    controller.abort();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
   });
 
   try {
-    const { upstreamRes, failureCode, failureDetail } = await fetchDriveUpstreamVideo({
+    let result = await fetchDriveUpstreamVideo({
       fileId,
       driveAccessToken: payload.t,
       rangeHeader,
       signal: controller.signal,
     });
+
+    // If a clamped range triggered an unexpected failure, retry once with the browser's original range
+    if (!result.upstreamRes && fallbackUnclampedRange && !controller.signal.aborted) {
+      result = await fetchDriveUpstreamVideo({
+        fileId,
+        driveAccessToken: payload.t,
+        rangeHeader: fallbackUnclampedRange,
+        signal: controller.signal,
+      });
+    }
+
+    const { upstreamRes, failureCode, failureDetail } = result;
 
     if (!upstreamRes) {
       res.status(422).json({
@@ -1524,23 +1911,56 @@ async function handleVideoStreamProxy(req: Request, res: Response): Promise<void
       return;
     }
 
-    const contentType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
-
-    if (isProbe) {
+    if (upstreamRes.status === 416) {
       if (upstreamRes.body) {
         await upstreamRes.body.cancel().catch(() => {});
+      }
+      const errRange = upstreamRes.headers.get('content-range');
+      if (errRange) {
+        res.setHeader('Content-Range', errRange);
+      }
+      res.status(416).end();
+      return;
+    }
+
+    const contentType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
+    const responseContentType = normalizePlayableVideoContentType(contentType);
+
+    if (isProbe) {
+      let looksLikeHtml = false;
+      if (upstreamRes.status === 206 && upstreamRes.body) {
+        try {
+          const headBuf = Buffer.from(await upstreamRes.arrayBuffer());
+          const headText = headBuf.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+          if (headText.startsWith('<!doctype') || headText.startsWith('<html')) {
+            looksLikeHtml = true;
+          }
+        } catch {
+          // ignore probe head read failure
+        }
+      } else if (upstreamRes.body) {
+        await upstreamRes.body.cancel().catch(() => {});
+      }
+      if (looksLikeHtml) {
+        res.status(422).json({
+          ok: false,
+          playable: false,
+          code: 'DRIVE_FILE_NOT_SHARED',
+          error:
+            'Google Drive returned a web page instead of the video stream. Please verify the file is shared as "Anyone with the link → Viewer".',
+        });
+        return;
       }
       res.status(200).json({
         ok: true,
         playable: true,
-        contentType: contentType || 'video/mp4',
+        contentType: responseContentType,
+        contentRange: upstreamRes.headers.get('content-range') || undefined,
       });
       return;
     }
 
     const status = upstreamRes.status === 206 ? 206 : 200;
-    const responseContentType =
-      contentType && !contentType.includes('octet-stream') ? contentType : 'video/mp4';
 
     res.status(status);
     res.setHeader('Content-Type', responseContentType);
@@ -1548,8 +1968,9 @@ async function handleVideoStreamProxy(req: Request, res: Response): Promise<void
     res.setHeader('Cache-Control', 'private, max-age=300');
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
+    const hasUpstreamEncoding = Boolean(upstreamRes.headers.get('content-encoding'));
     const contentLength = upstreamRes.headers.get('content-length');
-    if (contentLength) {
+    if (contentLength && !hasUpstreamEncoding) {
       res.setHeader('Content-Length', contentLength);
     }
     const contentRange = upstreamRes.headers.get('content-range');
@@ -1557,7 +1978,10 @@ async function handleVideoStreamProxy(req: Request, res: Response): Promise<void
       res.setHeader('Content-Range', contentRange);
     }
 
-    if (!upstreamRes.body) {
+    if (req.method === 'HEAD' || !upstreamRes.body) {
+      if (upstreamRes.body) {
+        await upstreamRes.body.cancel().catch(() => {});
+      }
       res.end();
       return;
     }
@@ -1566,8 +1990,13 @@ async function handleVideoStreamProxy(req: Request, res: Response): Promise<void
     nodeStream.on('error', () => {
       if (!res.headersSent) {
         res.status(502).end();
-      } else {
+      } else if (!res.writableEnded) {
         res.end();
+      }
+    });
+    res.on('close', () => {
+      if (!nodeStream.destroyed) {
+        nodeStream.destroy();
       }
     });
     nodeStream.pipe(res);
@@ -1584,6 +2013,187 @@ async function handleVideoStreamProxy(req: Request, res: Response): Promise<void
       });
     }
   }
+}
+
+function getRazorpayCredentials(): { keyId: string; keySecret: string } | null {
+  const keyId = (process.env.RAZORPAY_KEY_ID ?? '').trim();
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET ?? '').trim();
+  if (!keyId || !keySecret) return null;
+  return { keyId, keySecret };
+}
+
+async function handleRazorpayStatus(_req: Request, res: Response): Promise<void> {
+  const creds = getRazorpayCredentials();
+  res.status(200).json({
+    ok: true,
+    configured: Boolean(creds),
+    keyId: creds ? creds.keyId : undefined,
+  });
+}
+
+async function handleRazorpayCreateOrder(req: Request, res: Response): Promise<void> {
+  const authResult = await authenticateBearerRequest(
+    req,
+    res,
+    'Sign-in is required to initiate a Razorpay payment.',
+  );
+  if (!authResult) return;
+
+  const creds = getRazorpayCredentials();
+  if (!creds) {
+    res.status(503).json({
+      ok: false,
+      code: 'RAZORPAY_NOT_CONFIGURED',
+      error:
+        'Razorpay payment gateway is not configured on this server yet. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in server environment secrets.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const audienceId = cleanSingleLine(body.audienceId, 128, '');
+  const audienceName = cleanSingleLine(body.audienceName, 100, 'Custom Training');
+  const currencyRaw = cleanSingleLine(body.currency, 8, 'INR').toUpperCase();
+  const currency = currencyRaw === 'USD' ? 'USD' : 'INR';
+  const amount = Number(body.amount ?? 0);
+
+  if (!audienceId || !/^[a-zA-Z0-9_-]{2,128}$/.test(audienceId)) {
+    res.status(400).json({
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Valid custom audience ID is required.',
+    });
+    return;
+  }
+  if (!Number.isFinite(amount) || amount < 1 || amount > 1_000_000) {
+    res.status(400).json({
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Payment amount must be between 1 and 1,000,000.',
+    });
+    return;
+  }
+
+  const amountSubunits = Math.round(amount * 100);
+  const receipt = `racf_${audienceId.slice(0, 14)}_${Date.now().toString(36)}`.slice(0, 40);
+  const basicAuth = Buffer.from(`${creds.keyId}:${creds.keySecret}`, 'utf8').toString('base64');
+
+  try {
+    const orderRes = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Basic ${basicAuth}`,
+      },
+      body: JSON.stringify({
+        amount: amountSubunits,
+        currency,
+        receipt,
+        notes: {
+          audienceId,
+          audienceName,
+          userEmail: authResult.user.email,
+          uid: authResult.user.uid,
+        },
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    const data = (await orderRes.json().catch(() => ({}))) as {
+      id?: string;
+      amount?: number;
+      currency?: string;
+      error?: { description?: string };
+    };
+
+    if (!orderRes.ok || !data.id) {
+      res.status(502).json({
+        ok: false,
+        code: 'RAZORPAY_ORDER_FAILED',
+        error:
+          data.error?.description || `Razorpay order creation failed (HTTP ${orderRes.status}).`,
+      });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      orderId: data.id,
+      amountSubunits: data.amount ?? amountSubunits,
+      amount,
+      currency,
+      keyId: creds.keyId,
+    });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      code: 'RAZORPAY_UNREACHABLE',
+      error: err instanceof Error ? err.message : 'Unable to reach Razorpay API.',
+    });
+  }
+}
+
+async function handleRazorpayVerify(req: Request, res: Response): Promise<void> {
+  const authResult = await authenticateBearerRequest(
+    req,
+    res,
+    'Sign-in is required to verify a Razorpay payment.',
+  );
+  if (!authResult) return;
+
+  const creds = getRazorpayCredentials();
+  if (!creds) {
+    res.status(503).json({
+      ok: false,
+      code: 'RAZORPAY_NOT_CONFIGURED',
+      error: 'Razorpay payment gateway is not configured on this server.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const orderId = cleanSingleLine(body.razorpay_order_id, 128, '');
+  const paymentId = cleanSingleLine(body.razorpay_payment_id, 128, '');
+  const signature = cleanSingleLine(body.razorpay_signature, 128, '').toLowerCase();
+
+  if (!orderId || !paymentId || !/^[a-f0-9]{64}$/.test(signature)) {
+    res.status(400).json({
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Valid Razorpay order ID, payment ID, and signature are required.',
+    });
+    return;
+  }
+
+  const expectedSignature = crypto
+    .createHmac('sha256', creds.keySecret)
+    .update(`${orderId}|${paymentId}`)
+    .digest('hex')
+    .toLowerCase();
+
+  const expectedBuf = Buffer.from(expectedSignature, 'hex');
+  const providedBuf = Buffer.from(signature, 'hex');
+  const verified =
+    expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
+
+  if (!verified) {
+    res.status(400).json({
+      ok: false,
+      verified: false,
+      code: 'SIGNATURE_MISMATCH',
+      error: 'Razorpay payment signature could not be verified.',
+    });
+    return;
+  }
+
+  res.status(200).json({
+    ok: true,
+    verified: true,
+    orderId,
+    paymentId,
+    verificationSignature: expectedSignature,
+    userEmail: authResult.user.email,
+  });
 }
 
 export function createApiApp(): Express {
@@ -1617,6 +2227,7 @@ export function createApiApp(): Express {
           (process.env.RACFORGE_MAIL_RELAY_SECRET ?? '').trim(),
       ),
       crmWebhookConfigured: Boolean((process.env.RACFORGE_CRM_WEBHOOK_URL ?? '').trim()),
+      razorpayConfigured: Boolean(getRazorpayCredentials()),
     });
   });
 
@@ -1634,6 +2245,22 @@ export function createApiApp(): Express {
 
   app.post('/api/crm/sync-event', (req, res) => {
     void handleCrmSyncEvent(req, res);
+  });
+
+  app.post('/api/crm/ping', (req, res) => {
+    void handleCrmWebhookPing(req, res);
+  });
+
+  app.get('/api/payments/razorpay/status', (req, res) => {
+    void handleRazorpayStatus(req, res);
+  });
+
+  app.post('/api/payments/razorpay/create-order', (req, res) => {
+    void handleRazorpayCreateOrder(req, res);
+  });
+
+  app.post('/api/payments/razorpay/verify', (req, res) => {
+    void handleRazorpayVerify(req, res);
   });
 
   app.post('/api/video/stream-token', (req, res) => {
